@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Head-tracked 3D window</title>
+<meta name="claude:search" content="A head-tracked 3D viewer that turns the screen into a window: a chair sits in a room behind the glass, and the view shifts as your head moves, using face tracking from the front camera or dragging as a fallback. Pick a built-in task chair or bowl chair, or load your own GLB model. Similar to off-axis projection or 'fish tank VR' parallax demos.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#0d0e10;--ink:#f2f2f0;--dim:#9a9ca3;--pill:rgba(28,29,33,.82);--acc:#ffd84a}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px/1.4 Manrope,system-ui,sans-serif;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+button,label.btn{font:600 14px Manrope,system-ui,sans-serif;color:var(--ink);background:rgba(255,255,255,.08);border:0;border-radius:999px;min-height:40px;padding:0 16px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
+button:focus-visible,label.btn:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+header{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 14px) 18px 0;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;pointer-events:none}
+header h1{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em}
+header p{margin:2px 0 0;color:var(--dim);font-size:13px;max-width:34ch}
+#dot{width:10px;height:10px;border-radius:50%;background:#555;margin-top:6px;flex:none;transition:background .3s}
+#dot.on{background:#ff4b4b;box-shadow:0 0 10px #ff4b4b}
+#ui{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 16px);transform:translateX(-50%);width:min(440px,calc(100% - 24px));display:grid;gap:8px}
+#status{justify-self:center;background:var(--pill);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:12px;padding:7px 12px;font-size:13px;color:var(--dim);text-align:center;max-width:100%}
+.row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:var(--pill);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:999px;padding:4px;gap:2px}
+.seg button,.seg label.btn{background:transparent;color:var(--dim);padding:0 8px;white-space:nowrap}
+.seg [aria-pressed=true]{background:var(--ink);color:#111}
+#cam{background:var(--acc);color:#111}
+#cam.on{background:rgba(255,255,255,.12);color:var(--ink)}
+.row button{backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);background-color:var(--pill)}
+.row #cam{background:var(--acc)}
+.row #cam.on{background:var(--pill)}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+video{display:none}
+</style>
+<canvas id="c" aria-label="3D chair inside a room behind the screen"></canvas>
+<header>
+  <div><h1>Look through the glass</h1><p>Move your head (or drag) and the room shifts like a real window.</p></div>
+  <div id="dot" title="Camera tracking"></div>
+</header>
+<div id="ui">
+  <div id="status">Loading 3D…</div>
+  <div class="seg" role="group" aria-label="Model">
+    <button id="m-task" aria-pressed="true">Task chair</button>
+    <button id="m-bowl" aria-pressed="false">Bowl chair</button>
+    <label class="btn" id="m-file" aria-pressed="false">Your .glb<input id="file" type="file" accept=".glb,.gltf,model/gltf-binary"></label>
+  </div>
+  <div class="row">
+    <button id="cam">Start camera</button>
+    <button id="recenter">Recenter</button>
+  </div>
+</div>
+<video id="v" playsinline muted></video>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
+{
+const $=id=>document.getElementById(id);
+const status=t=>{$('status').textContent=t};
+
+// ---------- renderer / scene ----------
+const canvas=$('c');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.35;
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x1a1b1f);
+const pmrem=new THREE.PMREMGenerator(renderer);
+scene.environment=pmrem.fromScene(new RoomEnvironment(),0.04).texture;
+const cam=new THREE.PerspectiveCamera();
+cam.matrixAutoUpdate=true;
+
+const key=new THREE.DirectionalLight(0xffffff,2.2);
+key.castShadow=true;key.shadow.mapSize.set(2048,2048);key.shadow.radius=6;key.shadow.bias=-0.0005;
+const fill=new THREE.DirectionalLight(0xdfe6ff,0.7);fill.position.set(-2,1,6);
+scene.add(key,key.target,fill,new THREE.HemisphereLight(0xffffff,0x3a3b40,0.8));
+
+// screen size in world units (the glass); eye is in front of it at +z
+let hw=1,hh=1,ez0=4,floorY=-1;
+const eye=new THREE.Vector3(0,0,4),target=new THREE.Vector3(0,0,4);
+
+// ---------- room behind the glass ----------
+function gridTex(){
+  const c=document.createElement('canvas');c.width=c.height=256;const g=c.getContext('2d');
+  g.fillStyle='#4a4c52';g.fillRect(0,0,256,256);g.strokeStyle='rgba(255,255,255,.22)';g.lineWidth=3;g.strokeRect(0,0,256,256);
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=8;return t;
+}
+const room=new THREE.Group();scene.add(room);
+function buildRoom(){
+  room.clear();
+  const D=hw*2.2,cell=hw/3;
+  const wall=(w,h,pos,rot)=>{
+    const t=gridTex();t.repeat.set(w/cell,h/cell);
+    const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshStandardMaterial({map:t,roughness:.95}));
+    m.position.copy(pos);m.rotation.set(...rot);m.receiveShadow=true;room.add(m);
+  };
+  wall(hw*2,D,new THREE.Vector3(0,floorY,-D/2),[-Math.PI/2,0,0]);      // floor
+  const sill=new THREE.Mesh(new THREE.PlaneGeometry(hw*2,floorY+hh),new THREE.MeshStandardMaterial({color:0x111214,roughness:.6}));sill.position.set(0,(floorY-hh)/2,0);room.add(sill); // sill under the glass
+  wall(hw*2,D,new THREE.Vector3(0,hh,-D/2),[Math.PI/2,0,0]);        // ceiling
+  const wh=hh-floorY,wy=(hh+floorY)/2;
+  wall(hw*2,wh,new THREE.Vector3(0,wy,-D),[0,0,0]);                 // back
+  wall(D,wh,new THREE.Vector3(-hw,wy,-D/2),[0,Math.PI/2,0]);       // left
+  wall(D,wh,new THREE.Vector3(hw,wy,-D/2),[0,-Math.PI/2,0]);       // right
+  key.position.set(hw*.8,hh*1.5,hw*2);key.target.position.set(0,floorY,-D*.4);
+  const s=key.shadow.camera,r=Math.max(hw,hh)*2;s.left=-r;s.right=r;s.top=r;s.bottom=-r;s.near=.1;s.far=r*5;s.updateProjectionMatrix();
+}
+
+// ---------- materials ----------
+function meshTex(){
+  const c=document.createElement('canvas');c.width=c.height=64;const g=c.getContext('2d');
+  g.fillStyle='#fff';g.fillRect(0,0,64,64);g.fillStyle='#000';
+  for(let y=0;y<64;y+=8)for(let x=0;x<64;x+=8)g.fillRect(x+2,y+2,5,5);
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(26,22);return t;
+}
+const M={
+  dark:new THREE.MeshStandardMaterial({color:0x3a3b41,roughness:.4,metalness:.2}),
+  metal:new THREE.MeshStandardMaterial({color:0xc4c7cc,roughness:.22,metalness:1}),
+  mesh:new THREE.MeshStandardMaterial({color:0x8d8f99,roughness:.7,alphaMap:meshTex(),transparent:true,alphaTest:.3,side:THREE.DoubleSide}),
+  shell:new THREE.MeshStandardMaterial({color:0xf3f1ec,roughness:.3,metalness:0}),
+  cushion:new THREE.MeshStandardMaterial({color:0xe2543a,roughness:.85}),
+};
+const shadowAll=o=>o.traverse(m=>{if(m.isMesh){m.castShadow=true;m.receiveShadow=true}});
+const add=(g,geo,mat,x=0,y=0,z=0)=>{const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);g.add(m);return m};
+
+// chairs are built with the floor at y=-1, about 1.6 tall
+function taskChair(){
+  const g=new THREE.Group();
+  add(g,new THREE.CylinderGeometry(.075,.075,.09,24),M.metal,0,-.87,0);
+  for(let i=0;i<5;i++){
+    const a=i*Math.PI*2/5+Math.PI/10,cx=Math.cos(a),sz=Math.sin(a);
+    const leg=add(g,new RoundedBoxGeometry(.58,.055,.09,3,.02),M.metal,cx*.3,-.885,sz*.3);leg.rotation.y=-a;
+    const cast=add(g,new THREE.CylinderGeometry(.05,.05,.04,20),M.dark,cx*.58,-.945,sz*.58);cast.rotation.x=Math.PI/2;cast.rotation.z=a;
+    add(g,new THREE.CylinderGeometry(.012,.012,.04,8),M.metal,cx*.58,-.9,sz*.58);
+  }
+  add(g,new THREE.CylinderGeometry(.05,.055,.22,20),M.dark,0,-.74,0);
+  add(g,new THREE.CylinderGeometry(.033,.033,.3,20),M.metal,0,-.5,0);
+  add(g,new RoundedBoxGeometry(.32,.07,.32,3,.03),M.dark,0,-.37,0);
+  // seat: frame + mesh
+  add(g,new RoundedBoxGeometry(.92,.07,.82,4,.035),M.dark,0,-.3,.02);
+  const seat=add(g,new THREE.PlaneGeometry(.82,.72),M.mesh,0,-.262,.02);seat.rotation.x=-Math.PI/2;
+  // curved back
+  const back=new THREE.Group();back.position.set(0,-.3,-.4);back.rotation.x=-.14;g.add(back);
+  const r=1.1,L=.36,bh=.82,cz=r,yb=.18;
+  const arc=y=>{const p=[];for(let i=0;i<=10;i++){const t=Math.PI-L+2*L*i/10;p.push(new THREE.Vector3(r*Math.sin(t),y,cz+r*Math.cos(t)))}return p};
+  const pts=[...arc(yb+bh),...arc(yb).reverse()];
+  add(back,new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts,true,'catmullrom',.08),160,.03,10,true),M.dark);
+  const bm=add(back,new THREE.CylinderGeometry(r,r,bh,32,1,true,Math.PI-L,2*L),M.mesh,0,yb+bh/2,cz);
+  add(back,new THREE.TubeGeometry(new THREE.CatmullRomCurve3(arc(yb+.28).map(p=>p.setZ(p.z+.03))),40,.018,8),M.dark);
+  add(back,new RoundedBoxGeometry(.1,.3,.06,3,.02),M.dark,0,.05,.0);
+  // arms
+  for(const s of[-1,1]){
+    add(g,new RoundedBoxGeometry(.05,.3,.07,3,.02),M.dark,s*.43,-.16,0);
+    add(g,new RoundedBoxGeometry(.09,.045,.34,3,.02),M.dark,s*.43,0,.02);
+    add(g,new RoundedBoxGeometry(.18,.04,.06,3,.015),M.dark,s*.36,-.3,0);
+  }
+  shadowAll(g);return g;
+}
+function bowlChair(){
+  const g=new THREE.Group();
+  const prof=[];for(let i=0;i<=24;i++){const t=i/24*Math.PI*.5;prof.push(new THREE.Vector2(.08+.62*Math.sin(t),-.55*Math.cos(t)))}
+  const shell=add(g,new THREE.LatheGeometry(prof,64),M.shell,0,.05,0);shell.material=M.shell.clone();shell.material.side=THREE.DoubleSide;
+  shell.rotation.x=.32;shell.scale.set(1,1.05,1);
+  add(g,new THREE.TorusGeometry(.7,.025,12,64),M.shell,0,.05,0).rotation.x=Math.PI/2+.32;
+  const cush=add(g,new THREE.SphereGeometry(.5,48,24,0,Math.PI*2,Math.PI*.55,Math.PI*.45),M.cushion,0,.02,.04);cush.rotation.x=.32;cush.scale.set(1,.6,1);
+  add(g,new THREE.CylinderGeometry(.04,.06,.42,24),M.metal,0,-.71,0);
+  add(g,new THREE.CylinderGeometry(.34,.36,.06,48),M.metal,0,-.97,0);
+  shadowAll(g);return g;
+}
+
+// ---------- placing a model ----------
+let current=null,current_kind='task',userModel=null;
+const holder=new THREE.Group();scene.add(holder);
+function place(){
+  if(!current)return;
+  const s=Math.min(1.15*hw,(hh-floorY)*.5);
+  holder.scale.setScalar(s);
+  holder.position.set(0,floorY+s,-0.55*s);
+}
+function show(kind){
+  current_kind=kind;holder.clear();
+  current=kind==='task'?taskChair():kind==='bowl'?bowlChair():userModel;
+  if(current)holder.add(current);
+  holder.rotation.y=kind==='bowl'?0:-.5;
+  for(const[id,k]of[['m-task','task'],['m-bowl','bowl'],['m-file','file']])$(id).setAttribute('aria-pressed',k===kind);
+  place();
+}
+const loader=new GLTFLoader();
+const draco=new DRACOLoader();draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/gltf/');loader.setDRACOLoader(draco);
+$('file').addEventListener('change',e=>{
+  const f=e.target.files[0];if(!f)return;
+  status('Loading '+f.name+'…');
+  const url=URL.createObjectURL(f);
+  loader.load(url,gl=>{
+    const m=gl.scene,box=new THREE.Box3().setFromObject(m),size=box.getSize(new THREE.Vector3()),c=box.getCenter(new THREE.Vector3());
+    const k=1.6/Math.max(size.y,size.x*.85,size.z*.85);
+    const wrap=new THREE.Group();m.position.set(-c.x,-box.min.y,-c.z);wrap.add(m);wrap.scale.setScalar(k);wrap.position.y=-1;
+    const out=new THREE.Group();out.add(wrap);shadowAll(out);
+    userModel=out;show('file');URL.revokeObjectURL(url);status(f.name+' loaded');
+  },undefined,()=>{status('Could not read that model. Try a .glb file.');URL.revokeObjectURL(url)});
+});
+$('m-task').onclick=()=>show('task');
+$('m-bowl').onclick=()=>show('bowl');
+
+// ---------- off-axis projection: the screen is a window ----------
+function resize(){
+  const w=innerWidth,h=innerHeight,a=w/h;
+  renderer.setSize(w,h,false);
+  hw=a>=1?a:1;hh=a>=1?1:1/a;ez0=2.4*Math.max(hw,hh);
+  const ui=$('ui').getBoundingClientRect().height+30;floorY=-hh+2*hh*Math.min(.32,ui/h);
+  target.set(0,0,ez0);eye.copy(target);
+  buildRoom();place();
+}
+function project(){
+  const n=.05,f=200,s=n/eye.z;
+  cam.position.copy(eye);cam.quaternion.identity();cam.updateMatrixWorld();
+  cam.projectionMatrix.makePerspective((-hw-eye.x)*s,(hw-eye.x)*s,(hh-eye.y)*s,(-hh-eye.y)*s,n,f);
+  cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+}
+
+// ---------- input: drag fallback + idle sway ----------
+let drag=null,lastInput=0,tracking=false;
+canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,tx:target.x,ty:target.y};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
+canvas.addEventListener('pointermove',e=>{
+  if(!drag||tracking)return;
+  const k=1.3*hw/innerWidth*2;
+  target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-hw*1.3,hw*1.3);
+  target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,-hh*.6,hh*.6);
+  lastInput=performance.now();
+});
+canvas.addEventListener('pointerup',()=>{drag=null});
+canvas.addEventListener('dblclick',()=>recenter());
+
+// ---------- face tracking ----------
+const video=$('v');let landmarker=null,stream=null,base={x:.5,y:.5,ipd:.15},raw=null,lastVT=-1;
+async function startCam(){
+  if(stream){stopCam();return}
+  status('Asking for the camera…');
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});
+  }catch(err){
+    stream=null;
+    status(location.protocol==='https:'||location.hostname==='localhost'?'Camera is blocked here. Drag to look around, or open the file on your own https host.':'Camera needs https. Drag to look around for now.');
+    return;
+  }
+  video.srcObject=stream;await video.play();
+  if(!landmarker){
+    status('Loading face tracker…');
+    try{
+      const {FaceLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+      const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+      landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1});
+    }catch(err){status('Face tracker could not load here. Drag to look around.');stopCam();return}
+  }
+  tracking=true;$('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
+  status('Face the front camera in soft light, then tap Recenter');
+  setTimeout(recenter,900);
+}
+function stopCam(){
+  stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;raw=null;
+  $('cam').textContent='Start camera';$('cam').classList.remove('on');$('dot').classList.remove('on');
+  target.set(0,0,ez0);status('Drag to look around');
+}
+function track(){
+  if(!tracking||!landmarker||video.readyState<2||video.currentTime===lastVT)return;
+  lastVT=video.currentTime;
+  const r=landmarker.detectForVideo(video,performance.now());
+  const p=r.faceLandmarks?.[0];if(!p){return}
+  const a=p[33],b=p[263],ia=p[468]||a,ib=p[473]||b;
+  raw={x:(ia.x+ib.x)/2,y:(ia.y+ib.y)/2,ipd:Math.hypot(a.x-b.x,a.y-b.y)};
+  const z=THREE.MathUtils.clamp(ez0*base.ipd/raw.ipd,ez0*.45,ez0*2.2);
+  target.set(-(raw.x-base.x)*1.15*z,-(raw.y-base.y)*0.9*z,z);
+}
+function recenter(){
+  if(raw){base={...raw};status('Centered. Move your head slowly.')}
+  target.set(0,0,ez0);lastInput=performance.now();
+}
+$('cam').onclick=startCam;$('recenter').onclick=recenter;
+
+// ---------- loop ----------
+const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
+function frame(t){
+  track();
+  if(!tracking&&!drag&&!reduce&&t-lastInput>3500){
+    const k=(t-lastInput-3500)/1000,amp=Math.min(1,k/2)*hw*.9;
+    target.set(Math.sin(t/2200)*amp,Math.sin(t/3100)*amp*.5,ez0);
+  }
+  eye.lerp(target,tracking?.22:.12);
+  project();
+  renderer.render(scene,cam);
+  requestAnimationFrame(frame);
+}
+addEventListener('resize',resize);
+resize();show('task');
+status('Tap Start camera, or drag to look around');
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
