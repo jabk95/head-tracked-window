@@ -23,7 +23,7 @@ button:focus-visible,label.btn:focus-within{outline:2px solid var(--acc);outline
 #dot.on{background:#ff4b4b;box-shadow:0 0 10px #ff4b4b}
 #info{display:flex;align-items:center;gap:8px;background:var(--pill);border-radius:999px;padding:8px 12px;font-size:13px;color:var(--dim)}
 #ui{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 14px);transform:translateX(-50%);width:min(440px,calc(100% - 24px));display:grid;gap:8px}
-.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:var(--pill);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:999px;padding:4px;gap:2px}
+.seg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:var(--pill);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:999px;padding:4px;gap:2px}
 .seg button,.seg label.btn{background:transparent;backdrop-filter:none;color:var(--dim);padding:0 8px;white-space:nowrap}
 .seg [aria-pressed=true]{background:var(--ink);color:#111}
 .row{display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap}
@@ -42,9 +42,10 @@ video{display:none}
 <div id="top"><div id="info"><span id="dot"></span><span id="status">Loading 3D…</span></div></div>
 <div id="ui">
   <div class="seg" role="group" aria-label="Model">
-    <button id="m-task" aria-pressed="true">Task chair</button>
-    <button id="m-bowl" aria-pressed="false">Bowl chair</button>
-    <label class="btn" id="m-file" aria-pressed="false">Your .glb<input id="file" type="file" accept=".glb,.gltf,model/gltf-binary"></label>
+    <button id="m-task" aria-pressed="true">Chair</button>
+    <button id="m-bowl" aria-pressed="false">Bowl</button>
+    <button id="m-knot" aria-pressed="false">Sculpture</button>
+    <label class="btn" id="m-file" aria-pressed="false">.glb<input id="file" type="file" accept=".glb,.gltf,model/gltf-binary"></label>
   </div>
   <div class="row">
     <button id="cam">Start camera</button>
@@ -165,6 +166,15 @@ function bowlChair(){
 
 
 
+function sculpture(){
+  const g=new THREE.Group();
+  const stone=new THREE.MeshStandardMaterial({color:0xe9e6df,roughness:.55});
+  add(g,new RoundedBoxGeometry(.7,.62,.7,4,.04),stone,0,-.69,0);
+  add(g,new RoundedBoxGeometry(.8,.06,.8,4,.03),stone,0,-.35,0);
+  const knot=add(g,new THREE.TorusKnotGeometry(.3,.1,300,40,2,3),new THREE.MeshPhysicalMaterial({color:0xc9d4ff,metalness:.85,roughness:.12,iridescence:1,iridescenceIOR:1.6,iridescenceThicknessRange:[200,900],clearcoat:1}),0,.24,0);
+  knot.name='spin';
+  shadowAll(g);return g;
+}
 function blobTex(){
   const c=document.createElement('canvas');c.width=c.height=128;const g=c.getContext('2d');
   const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,.6)');r.addColorStop(1,'rgba(255,255,255,0)');
@@ -195,9 +205,9 @@ function place(){
 }
 function show(k){
   kind=k;holder.clear();holder.add(glow,catcher);
-  current=k==='task'?taskChair():k==='bowl'?bowlChair():userModel;
-  if(current){current.rotation.y=k==='bowl'?0:-.55;holder.add(current)}
-  for(const[id,kk]of[['m-task','task'],['m-bowl','bowl'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
+  current=k==='task'?taskChair():k==='bowl'?bowlChair():k==='knot'?sculpture():userModel;
+  if(current){current.rotation.y=k==='task'||k==='file'?-.55:0;holder.add(current)}
+  for(const[id,kk]of[['m-task','task'],['m-bowl','bowl'],['m-knot','knot'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
   place();
 }
 const loader=new GLTFLoader();
@@ -216,6 +226,7 @@ $('file').addEventListener('change',e=>{
 });
 $('m-task').onclick=()=>show('task');
 $('m-bowl').onclick=()=>show('bowl');
+$('m-knot').onclick=()=>show('knot');
 
 // ---------- the two physical panels ----------
 function defaultFold(){
@@ -288,33 +299,51 @@ async function startCam(){
     try{
       const {FaceLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
       const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-      landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1});
+      landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1,outputFacialTransformationMatrixes:true});
     }catch(err){status('Face tracker could not load. Drag to look around.');stopCam();return}
   }
   tracking=true;$('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
   status('Face the upper camera');
 }
 function stopCam(){
-  stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;head=null;
+  stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;head=null;fx=new OneEuro();fy=new OneEuro();fz=new OneEuro(.6,.02);
   $('cam').textContent='Start camera';$('cam').classList.remove('on');$('dot').classList.remove('on');
   resetEye();status('Drag to look around');
 }
+// one-euro filter: heavy smoothing when still, light smoothing when moving (Casiez et al. 2012)
+class OneEuro{
+  constructor(minCut=1.0,beta=0.04,dCut=1.0){Object.assign(this,{minCut,beta,dCut,x:null,dx:0,t:0})}
+  a(cut,dt){const r=2*Math.PI*cut*dt;return r/(r+1)}
+  f(v,t){
+    if(this.x===null){this.x=v;this.t=t;return v}
+    const dt=Math.max(1e-3,t-this.t);this.t=t;
+    const dx=(v-this.x)/dt;this.dx+=this.a(this.dCut,dt)*(dx-this.dx);
+    const cut=this.minCut+this.beta*Math.abs(this.dx);
+    this.x+=this.a(cut,dt)*(v-this.x);return this.x;
+  }
+}
+let fx=new OneEuro(),fy=new OneEuro(),fz=new OneEuro(.6,.02);
 function track(){
   if(!tracking||!landmarker||video.readyState<2||video.currentTime===lastVT)return;
   lastVT=video.currentTime;
-  const r=landmarker.detectForVideo(video,performance.now());
-  const p=r.faceLandmarks?.[0];
+  const now=performance.now(),r=landmarker.detectForVideo(video,now);
+  const p=r.faceLandmarks?.[0],m=r.facialTransformationMatrixes?.[0]?.data;
   if(!p){if(++lost>15)status('Can’t see your face');return}
   lost=0;
   const vw=video.videoWidth,vh=video.videoHeight;
-  const L=p[468]||p[33],R=p[473]||p[263];
-  const lx=L.x*vw,ly=L.y*vh,rx=R.x*vw,ry=R.y*vh;
+  // direction to your eyes: average of the four eye corners (steadier than the irises)
+  const ids=[33,133,362,263];let ex=0,ey=0;for(const i of ids){ex+=p[i].x/4;ey+=p[i].y/4}
   const fpx=Math.hypot(vw,vh)/2/Math.tan(CAM_DFOV/2);
-  const d=IPD_CM*fpx/Math.hypot(lx-rx,ly-ry);
-  const mx=(lx+rx)/2-vw/2,my=(ly+ry)/2-vh/2,o=camPos();
-  head={x:-mx*d/fpx+o.x,y:-my*d/fpx+o.y,z:d};
-  target.set(head.x-trim.x,head.y-trim.y,THREE.MathUtils.clamp(d,10,120));
-  status(Math.round(d)+' cm away');
+  let d;
+  if(m){d=-m[14]}                              // head distance in cm from MediaPipe's full-face fit
+  else{const L=p[468]||p[33],R=p[473]||p[263];d=IPD_CM*fpx/Math.hypot((L.x-R.x)*vw,(L.y-R.y)*vh)}
+  if(!(d>5&&d<200))return;
+  const mx=ex*vw-vw/2,my=ey*vh-vh/2,o=camPos();
+  // the ray through the eye point, scaled to the head's distance; raw front-camera frames are not mirrored
+  const t=now/1000;
+  head={x:fx.f(-mx*d/fpx+o.x,t),y:fy.f(-my*d/fpx+o.y,t),z:fz.f(d,t)};
+  target.set(head.x-trim.x,head.y-trim.y,THREE.MathUtils.clamp(head.z,10,120));
+  status(Math.round(head.z)+' cm away');
 }
 function recenter(){
   if(head)trim={x:head.x,y:0};else resetEye();
@@ -345,7 +374,8 @@ function frame(t){
     const k=Math.min(1,(t-lastInput-3000)/2000),base=folded?18:(Ht-Hb)/2;
     target.set(Math.sin(t/2000)*12*k,base+Math.sin(t/2900)*5*k,folded?Hb+24:(coarse?32:60));
   }
-  eye.lerp(target,tracking?.55:.12);
+  if(tracking)eye.copy(target);else eye.lerp(target,.12);
+  const spin=holder.getObjectByName('spin');if(spin&&!reduce)spin.rotation.y=t/4000;
   draw();
   requestAnimationFrame(frame);
 }
