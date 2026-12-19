@@ -40,6 +40,8 @@ video{display:none}
 .trow b{color:var(--ink);font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
 #ruler{display:grid;gap:4px;font-size:12px;color:var(--dim)}#bar{display:block;height:8px;border-radius:2px;background:var(--acc)}
 #readout{margin:2px 0;font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:center}
+#ui,#top{transition:opacity .25s}
+body.clean #ui,body.clean #top,body.clean #tune{opacity:0;pointer-events:none}
 #cal{position:fixed;inset:0;display:none;background:rgba(0,0,0,.55);color:var(--ink);font-weight:600;text-align:center;align-items:center;justify-content:center;padding:24px;touch-action:none}
 #cal.on{display:flex}
 #line{position:fixed;left:0;right:0;height:2px;background:var(--acc);display:none;pointer-events:none}
@@ -67,7 +69,7 @@ video{display:none}
   <div class="trow"><span>Screen size</span><input id="t-scale" type="range" min="0.6" max="1.5" step="0.01"><b id="v-scale"></b></div>
   <div class="trow"><span>Distance</span><input id="t-dist" type="range" min="0.5" max="2" step="0.01"><b id="v-dist"></b></div>
   <div class="trow"><span>Effect</span><input id="t-gain" type="range" min="0.4" max="1.8" step="0.01"><b id="v-gain"></b></div>
-  <div class="trow"><span>Eye height</span><input id="t-yoff" type="range" min="-10" max="10" step="0.5"><b id="v-yoff"></b></div>
+  <div class="trow"><span>Eye height</span><input id="t-yoff" type="range" min="-25" max="25" step="0.5"><b id="v-yoff"></b></div>
   <p id="readout">Eye: –</p>
   <div class="row"><button id="t-30">Set 30 cm</button><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
 </div>
@@ -92,7 +94,10 @@ const V=(x,y,z)=>new THREE.Vector3(x,y,z);
 // Upper half of the screen stands up in the plane z=0 (y up); lower half lies on the table toward you (+z).
 const coarse=matchMedia('(pointer:coarse)').matches;
 const CM_BASE=coarse?0.0167:0.0265;
-const TUNE0={scale:1,dist:1,gain:1,yoff:0};
+const TUNE0={scale:1,dist:1,gain:1,yoff:0,xoff:0};
+let view={x:0,el:30,r:40};try{Object.assign(view,JSON.parse(localStorage.getItem('view')||'{}'))}catch(e){}
+const saveView=()=>{try{localStorage.setItem('view',JSON.stringify(view))}catch(e){}};
+const viewPt=()=>{const a=view.el*Math.PI/180;return V(view.x,view.r*Math.sin(a),view.r*Math.cos(a))};
 let tune={...TUNE0};try{Object.assign(tune,JSON.parse(localStorage.getItem('tune')||'{}'))}catch(e){}
 const cmpx=()=>CM_BASE*tune.scale;
 const EYE_W_CM=9.0;   // outer eye corner to outer eye corner, typical adult; 'Distance' calibrates it
@@ -234,8 +239,8 @@ function place(){
   let H,s;
   if(folded){
     // stand on the flat half, in the open corner in front of the upright half
-    H=Math.min(W*.72,Ht*1.05,Hb*1.2);s=H/1.6;
-    holder.position.set(0,s,Math.min(Hb*.42,H*.55));
+    H=Math.min(W*.8,Ht*1.25,Hb*1.1);s=H/1.6;
+    holder.position.set(0,s,Hb*.5);
   }else{
     H=Math.min(W*.62,(Ht+Hb)*.5);s=H/1.6;
     holder.position.set(0,(Ht-Hb)/2+0.2*s,0.15*H);
@@ -277,16 +282,26 @@ function defaultFold(){
   const hidden=Math.max(0,screen.height-innerHeight),top=Math.min(hidden,60);
   return THREE.MathUtils.clamp(screen.height/2-top,innerHeight*.3,innerHeight*.7);
 }
+const grid=new THREE.Group();scene.add(grid);
+function buildGrid(){
+  grid.clear();if(!folded)return;
+  const p=[],step=1,x0=-W/2,x1=W/2;
+  for(let x=Math.ceil(x0);x<=x1;x+=step)p.push(x,.002,0,x,.002,Hb, x,0,-.002,x,Ht,-.002);
+  for(let z=0;z<=Hb;z+=step)p.push(x0,.002,z,x1,.002,z);
+  for(let y=step;y<=Ht;y+=step)p.push(x0,y,-.002,x1,y,-.002);
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p,3));
+  grid.add(new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0x30333b})));
+}
 function layout(){
   const w=innerWidth,h=innerHeight;
   renderer.setSize(w,h,false);
   foldPx=folded?(foldFrac?foldFrac*h:defaultFold()):h/2;
   W=w*cmpx();Ht=foldPx*cmpx();Hb=(h-foldPx)*cmpx();
   if(!tracking)resetEye();
-  place();
+  buildGrid();place();
 }
 function resetEye(){
-  if(folded)target.set(0,20,35);else target.set(0,(Ht-Hb)/2,coarse?32:60);
+  if(folded)target.copy(viewPt());else target.set(0,(Ht-Hb)/2,coarse?32:60);
   eye.copy(target);
 }
 // generalized off-axis projection for a screen rectangle with corners pa (lower-left), pb (lower-right), pc (upper-left)
@@ -317,19 +332,25 @@ function draw(){
 
 // ---------- drag fallback + idle sway ----------
 let drag=null,lastInput=0;
-canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,tx:target.x,ty:target.y};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
+canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,tx:target.x,ty:target.y,vx:view.x,el:view.el};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
 canvas.addEventListener('pointermove',e=>{
   if(!drag||tracking)return;
   const k=28/innerWidth;
-  target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-20,20);
-  target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,folded?3:-14,folded?40:14);
+  if(folded){
+    view.x=THREE.MathUtils.clamp(drag.vx-(e.clientX-drag.x)*k,-20,20);
+    view.el=THREE.MathUtils.clamp(drag.el-(e.clientY-drag.y)*.15,8,80);
+    target.copy(viewPt());viewHint();
+  }else{
+    target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-20,20);
+    target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,-14,14);
+  }
   lastInput=performance.now();
 });
-canvas.addEventListener('pointerup',()=>{drag=null;if(!tracking&&folded)viewHint()});
-function viewHint(){status(`No camera: one eye ${Math.round(target.y)} cm above the table, ${Math.round(target.z)} cm out`)}
+canvas.addEventListener('pointerup',e=>{if(drag&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6)document.body.classList.toggle('clean');else if(drag&&folded&&!tracking)saveView();drag=null;if(!tracking&&folded)viewHint()});
+function viewHint(){const p=viewPt();status(`No camera · eye ${Math.round(p.y)} cm up, ${Math.round(p.z)} cm out. Drag up/down until it stands straight. Tap to hide controls`)}
 
 // ---------- face tracking (front camera sits just above the upright half) ----------
-const video=$('v');let landmarker=null,stream=null,trim={x:0,y:0},head=null,lastVT=-1,lost=0;
+const video=$('v');let landmarker=null,stream=null,anchor=null,head=null,lastVT=-1,lost=0;
 function camPos(){return folded?{x:0,y:Ht+1.2}:{x:0,y:Ht+1.2}}
 async function startCam(){
   if(stream){stopCam();return}
@@ -345,6 +366,7 @@ async function startCam(){
       landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1,outputFacialTransformationMatrixes:true});
     }catch(err){status('Face tracker could not load. Drag to look around.');stopCam();return}
   }
+  anchor=target.clone();
   tracking=true;$('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
   status('Face the upper camera');
 }
@@ -386,13 +408,23 @@ function track(){
   const t=now/1000;
   // raw front-camera frames are not mirrored: moving right moves you left in the image
   head={x:fx.f(-mx*k+o.x,t),y:fy.f(-my*k+o.y,t),z:fz.f(d,t)};
-  target.set((head.x-trim.x)*tune.gain,head.y*tune.gain+tune.yoff,THREE.MathUtils.clamp(head.z,10,120));
+  target.set((head.x-tune.xoff)*tune.gain,head.y*tune.gain+tune.yoff,THREE.MathUtils.clamp(head.z,10,120));
   status(Math.round(head.z)+' cm away');
   $('readout').textContent=`Eye: ${target.x.toFixed(1)} across · ${target.y.toFixed(1)} up · ${target.z.toFixed(1)} out (cm)`;
 }
+// with the camera on: keep your eye where the object looked solid, tap Recenter, and the tracking is scaled and shifted to match that spot
 function recenter(){
-  if(head)trim={x:head.x,y:0};else resetEye();
   lastInput=performance.now();
+  if(!head){resetEye();if(folded)viewHint();return}
+  const a=anchor||target.clone(),o=camPos();
+  const ratio=THREE.MathUtils.clamp(a.z/head.z,.5,2);
+  tune.dist=THREE.MathUtils.clamp(tune.dist*ratio,.4,2.5);
+  const hx=(head.x-o.x)*ratio+o.x,hy=(head.y-o.y)*ratio+o.y;
+  tune.xoff=hx-a.x/tune.gain;
+  tune.yoff=Math.round((a.y-hy*tune.gain)*2)/2;
+  try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){}
+  fx=new OneEuro();fy=new OneEuro();fz=new OneEuro(.6,.02);syncTune();
+  status('Locked to this spot');
 }
 $('cam').onclick=startCam;$('recenter').onclick=recenter;
 
@@ -420,7 +452,7 @@ for(const k of keys)$('t-'+k).addEventListener('input',e=>{tune[k]=+e.target.val
 $('t-30').onclick=()=>{if(!rawD){status('Start the camera first');return}tune.dist=THREE.MathUtils.clamp(tune.dist*30/rawD,.5,2);fz=new OneEuro(.6,.02);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){}syncTune();status('Distance set')};
 $('tunebtn').onclick=()=>{$('tune').hidden=!$('tune').hidden};
 $('t-done').onclick=()=>{$('tune').hidden=true};
-$('t-reset').onclick=()=>{tune={...TUNE0};try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){};syncTune();layout()};
+$('t-reset').onclick=()=>{tune={...TUNE0};view={x:0,el:30,r:40};saveView();try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){};syncTune();layout()};
 syncTune();
 
 // ---------- loop ----------
