@@ -286,7 +286,7 @@ function layout(){
   place();
 }
 function resetEye(){
-  if(folded)target.set(0,18,Hb+24);else target.set(0,(Ht-Hb)/2,coarse?32:60);
+  if(folded)target.set(0,20,35);else target.set(0,(Ht-Hb)/2,coarse?32:60);
   eye.copy(target);
 }
 // generalized off-axis projection for a screen rectangle with corners pa (lower-left), pb (lower-right), pc (upper-left)
@@ -325,7 +325,8 @@ canvas.addEventListener('pointermove',e=>{
   target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,folded?3:-14,folded?40:14);
   lastInput=performance.now();
 });
-canvas.addEventListener('pointerup',()=>{drag=null});
+canvas.addEventListener('pointerup',()=>{drag=null;if(!tracking&&folded)viewHint()});
+function viewHint(){status(`No camera: one eye ${Math.round(target.y)} cm above the table, ${Math.round(target.z)} cm out`)}
 
 // ---------- face tracking (front camera sits just above the upright half) ----------
 const video=$('v');let landmarker=null,stream=null,trim={x:0,y:0},head=null,lastVT=-1,lost=0;
@@ -350,7 +351,7 @@ async function startCam(){
 function stopCam(){
   stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;head=null;fx=new OneEuro();fy=new OneEuro();fz=new OneEuro(.6,.02);
   $('cam').textContent='Start camera';$('cam').classList.remove('on');$('dot').classList.remove('on');
-  resetEye();status('Drag to look around');
+  resetEye();if(folded)viewHint();else status('Drag to look around');
 }
 // one-euro filter: heavy smoothing when still, light smoothing when moving (Casiez et al. 2012)
 class OneEuro{
@@ -401,6 +402,7 @@ function setMode(f){
   $('mode').textContent=f?'Folded 90°':'Flat';
   $('crease').style.display=f?'':'none';
   layout();
+  if(!tracking)f?viewHint():status('Drag to look around');
 }
 $('mode').onclick=()=>setMode(!folded);
 $('crease').onclick=()=>{$('cal').classList.add('on');$('line').classList.add('on');$('line').style.top=foldPx+'px'};
@@ -425,7 +427,7 @@ syncTune();
 const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
 function frame(t){
   track();
-  if(!tracking&&!drag&&!reduce&&t-lastInput>3000){
+  if(!tracking&&!drag&&!reduce&&!folded&&t-lastInput>3000){
     const k=Math.min(1,(t-lastInput-3000)/2000),base=folded?18:(Ht-Hb)/2;
     target.set(Math.sin(t/2000)*12*k,base+Math.sin(t/2900)*5*k,folded?Hb+24:(coarse?32:60));
   }
@@ -436,7 +438,7 @@ function frame(t){
 }
 addEventListener('resize',layout);
 setMode(folded);show('task');
-status('Tap Start camera, or drag');
+if(folded)viewHint();else status('Tap Start camera, or drag');
 requestAnimationFrame(frame);
 }
 </script>
