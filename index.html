@@ -38,6 +38,7 @@ video{display:none}
 .trow{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;align-items:center;gap:8px;font-size:13px;color:var(--dim);min-height:36px}
 .trow input{width:100%;accent-color:var(--acc)}
 .trow b{color:var(--ink);font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+#ruler{display:grid;gap:4px;font-size:12px;color:var(--dim)}#bar{display:block;height:8px;border-radius:2px;background:var(--acc)}
 #readout{margin:2px 0;font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:center}
 #cal{position:fixed;inset:0;display:none;background:rgba(0,0,0,.55);color:var(--ink);font-weight:600;text-align:center;align-items:center;justify-content:center;padding:24px;touch-action:none}
 #cal.on{display:flex}
@@ -62,12 +63,13 @@ video{display:none}
   </div>
 </div>
 <div id="tune" hidden>
+  <div id="ruler"><i id="bar"></i><span>Screen size: make this bar exactly 5 cm on a ruler</span></div>
   <div class="trow"><span>Screen size</span><input id="t-scale" type="range" min="0.6" max="1.5" step="0.01"><b id="v-scale"></b></div>
-  <div class="trow"><span>Camera angle</span><input id="t-fov" type="range" min="50" max="100" step="1"><b id="v-fov"></b></div>
+  <div class="trow"><span>Distance</span><input id="t-dist" type="range" min="0.5" max="2" step="0.01"><b id="v-dist"></b></div>
   <div class="trow"><span>Effect</span><input id="t-gain" type="range" min="0.4" max="1.8" step="0.01"><b id="v-gain"></b></div>
   <div class="trow"><span>Eye height</span><input id="t-yoff" type="range" min="-10" max="10" step="0.5"><b id="v-yoff"></b></div>
   <p id="readout">Eye: –</p>
-  <div class="row"><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
+  <div class="row"><button id="t-30">Set 30 cm</button><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
 </div>
 <div id="cal">Tap right on the fold of your screen</div><div id="line"></div>
 <video id="v" playsinline muted></video>
@@ -90,10 +92,11 @@ const V=(x,y,z)=>new THREE.Vector3(x,y,z);
 // Upper half of the screen stands up in the plane z=0 (y up); lower half lies on the table toward you (+z).
 const coarse=matchMedia('(pointer:coarse)').matches;
 const CM_BASE=coarse?0.0167:0.0265;
-const TUNE0={scale:1,fov:75,gain:1,yoff:0};
+const TUNE0={scale:1,dist:1,gain:1,yoff:0};
 let tune={...TUNE0};try{Object.assign(tune,JSON.parse(localStorage.getItem('tune')||'{}'))}catch(e){}
 const cmpx=()=>CM_BASE*tune.scale;
-const IPD_CM=6.3;
+const EYE_W_CM=9.0;   // outer eye corner to outer eye corner, typical adult; 'Distance' calibrates it
+const FPX_GUESS=0.9;  // focal length as a fraction of the frame diagonal; cancels out of side-to-side position
 
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 
@@ -361,7 +364,7 @@ class OneEuro{
     this.x+=this.a(cut,dt)*(v-this.x);return this.x;
   }
 }
-let fx=new OneEuro(),fy=new OneEuro(),fz=new OneEuro(.6,.02);
+let rawD=0,fx=new OneEuro(),fy=new OneEuro(),fz=new OneEuro(.6,.02);
 function track(){
   if(!tracking||!landmarker||video.readyState<2||video.currentTime===lastVT)return;
   lastVT=video.currentTime;
@@ -370,17 +373,18 @@ function track(){
   if(!p){if(++lost>15)status('Can’t see your face');return}
   lost=0;
   const vw=video.videoWidth,vh=video.videoHeight;
-  // direction to your eyes: average of the four eye corners (steadier than the irises)
+  // eye centre = average of the four eye corners; size = outer corner to outer corner (wider = steadier than the irises)
   const ids=[33,133,362,263];let ex=0,ey=0;for(const i of ids){ex+=p[i].x/4;ey+=p[i].y/4}
-  const fpx=Math.hypot(vw,vh)/2/Math.tan(tune.fov*Math.PI/360);
-  let d;
-  if(m){d=-m[14]}                              // head distance in cm from MediaPipe's full-face fit
-  else{const L=p[468]||p[33],R=p[473]||p[263];d=IPD_CM*fpx/Math.hypot((L.x-R.x)*vw,(L.y-R.y)*vh)}
-  if(!(d>5&&d<200))return;
+  let wPx=Math.hypot((p[33].x-p[263].x)*vw,(p[33].y-p[263].y)*vh);
+  if(m)wPx/=Math.max(.6,Math.hypot(m[0],m[1]));   // undo the shrink when you turn your head
+  const k=EYE_W_CM*tune.dist/wPx;                      // cm per camera pixel at your face
+  const fpx=Math.hypot(vw,vh)*FPX_GUESS;
+  rawD=fpx*k;
+  const d=rawD;if(!(d>5&&d<200))return;
   const mx=ex*vw-vw/2,my=ey*vh-vh/2,o=camPos();
-  // the ray through the eye point, scaled to the head's distance; raw front-camera frames are not mirrored
   const t=now/1000;
-  head={x:fx.f(-mx*d/fpx+o.x,t),y:fy.f(-my*d/fpx+o.y,t),z:fz.f(d,t)};
+  // raw front-camera frames are not mirrored: moving right moves you left in the image
+  head={x:fx.f(-mx*k+o.x,t),y:fy.f(-my*k+o.y,t),z:fz.f(d,t)};
   target.set((head.x-trim.x)*tune.gain,head.y*tune.gain+tune.yoff,THREE.MathUtils.clamp(head.z,10,120));
   status(Math.round(head.z)+' cm away');
   $('readout').textContent=`Eye: ${target.x.toFixed(1)} across · ${target.y.toFixed(1)} up · ${target.z.toFixed(1)} out (cm)`;
@@ -407,9 +411,11 @@ $('cal').addEventListener('pointerup',e=>{
 });
 
 // ---------- tuning ----------
-const keys=['scale','fov','gain','yoff'],fmt={scale:v=>v.toFixed(2)+'×',fov:v=>v+'°',gain:v=>v.toFixed(2)+'×',yoff:v=>(v>0?'+':'')+v+' cm'};
-function syncTune(){for(const k of keys){$('t-'+k).value=tune[k];$('v-'+k).textContent=fmt[k](+tune[k])}}
-for(const k of keys)$('t-'+k).addEventListener('input',e=>{tune[k]=+e.target.value;$('v-'+k).textContent=fmt[k](tune[k]);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(err){};if(k==='scale')layout()});
+const keys=['scale','dist','gain','yoff'],fmt={scale:v=>v.toFixed(2)+'×',dist:v=>v.toFixed(2)+'×',gain:v=>v.toFixed(2)+'×',yoff:v=>(v>0?'+':'')+v+' cm'};
+function syncBar(){$('bar').style.width=(5/cmpx())+'px'}
+function syncTune(){syncBar();for(const k of keys){$('t-'+k).value=tune[k];$('v-'+k).textContent=fmt[k](+tune[k])}}
+for(const k of keys)$('t-'+k).addEventListener('input',e=>{tune[k]=+e.target.value;$('v-'+k).textContent=fmt[k](tune[k]);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(err){};if(k==='scale'){layout();syncBar()}});
+$('t-30').onclick=()=>{if(!rawD){status('Start the camera first');return}tune.dist=THREE.MathUtils.clamp(tune.dist*30/rawD,.5,2);fz=new OneEuro(.6,.02);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){}syncTune();status('Distance set')};
 $('tunebtn').onclick=()=>{$('tune').hidden=!$('tune').hidden};
 $('t-done').onclick=()=>{$('tune').hidden=true};
 $('t-reset').onclick=()=>{tune={...TUNE0};try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){};syncTune();layout()};
