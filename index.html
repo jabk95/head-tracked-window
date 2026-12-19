@@ -33,6 +33,10 @@ button:focus-visible,label.btn:focus-within{outline:2px solid var(--acc);outline
 .str input{width:90px;accent-color:var(--acc)}
 input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
 video{display:none}
+#cal{position:fixed;inset:0;display:none;background:rgba(0,0,0,.55);color:var(--ink);font-weight:600;text-align:center;align-items:center;justify-content:center;padding:24px;touch-action:none}
+#cal.on{display:flex}
+#line{position:fixed;left:0;right:0;height:2px;background:var(--acc);display:none;pointer-events:none}
+#line.on{display:block}
 </style>
 <canvas id="c" aria-label="3D chair floating behind and in front of the screen"></canvas>
 <div id="top"><div id="info"><span id="dot"></span><span id="status">Loading 3D…</span></div></div>
@@ -45,9 +49,11 @@ video{display:none}
   <div class="row">
     <button id="cam">Start camera</button>
     <button id="recenter">Recenter</button>
-    <label class="str">Effect <input id="gain" type="range" min="0.5" max="1.8" step="0.05" value="1"></label>
+    <button id="mode">Folded 90°</button>
+    <button id="crease">Set fold line</button>
   </div>
 </div>
+<div id="cal">Tap right on the fold of your screen</div><div id="line"></div>
 <video id="v" playsinline muted></video>
 
 <script type="importmap">
@@ -62,31 +68,38 @@ import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
 {
 const $=id=>document.getElementById(id);
 const status=t=>{$('status').textContent=t};
+const V=(x,y,z)=>new THREE.Vector3(x,y,z);
 
-// Everything is in real centimetres: the screen is a pane of glass at z=0, your eyes are in front at +z.
+// Real centimetres. The fold runs along the x axis at the origin.
+// Upper half of the screen stands up in the plane z=0 (y up); lower half lies on the table toward you (+z).
 const coarse=matchMedia('(pointer:coarse)').matches;
-const CM_PER_PX=coarse?0.0167:0.0265;   // phone CSS px vs. desktop CSS px
-const IPD_CM=6.3;                        // average distance between pupils
-const CAM_DFOV=75*Math.PI/180;           // front camera diagonal field of view (approx.)
+const CM_PER_PX=coarse?0.0167:0.0265;
+const IPD_CM=6.3;
+const CAM_DFOV=75*Math.PI/180;
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+
+let folded=store.get('mode')!=='flat';
+let foldFrac=parseFloat(store.get('fold'))||null;   // fold position as a fraction of page height
+let W=6,Ht=7,Hb=7,foldPx=400,tracking=false;
 
 const canvas=$('c');
 const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));
 renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
 renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.25;
+renderer.setScissorTest(true);
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x000000);
 const pmrem=new THREE.PMREMGenerator(renderer);
 scene.environment=pmrem.fromScene(new RoomEnvironment(),0.04).texture;
 scene.environmentIntensity=.7;
 const cam=new THREE.PerspectiveCamera();
 
-const key=new THREE.DirectionalLight(0xffffff,2.4);key.position.set(20,40,40);
+const key=new THREE.DirectionalLight(0xffffff,2.4);
 key.castShadow=true;key.shadow.mapSize.set(1024,1024);key.shadow.radius=8;key.shadow.bias=-0.0008;
-const rim=new THREE.DirectionalLight(0xbfd4ff,2.2);rim.position.set(-30,20,-40);
+const rim=new THREE.DirectionalLight(0xbfd4ff,2.2);
 scene.add(key,key.target,rim,new THREE.HemisphereLight(0xffffff,0x000000,.35));
 
-let hw=3,hh=7,ez0=35,gain=1;
-const eye=new THREE.Vector3(0,0,35),target=new THREE.Vector3(0,0,35);
+const eye=V(0,15,30),target=V(0,15,30);
 
 function meshTex(){
   const c=document.createElement('canvas');c.width=c.height=64;const g=c.getContext('2d');
@@ -152,32 +165,39 @@ function bowlChair(){
 
 
 
-// soft contact shadow that floats with the chair (no floor, no room: just the object in the void)
 function blobTex(){
   const c=document.createElement('canvas');c.width=c.height=128;const g=c.getContext('2d');
-  const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,.55)');r.addColorStop(1,'rgba(255,255,255,0)');
+  const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,.6)');r.addColorStop(1,'rgba(255,255,255,0)');
   g.fillStyle=r;g.fillRect(0,0,128,128);return new THREE.CanvasTexture(c);
 }
-const glow=new THREE.Mesh(new THREE.PlaneGeometry(2.2,2.2),new THREE.MeshBasicMaterial({map:blobTex(),transparent:true,depthWrite:false,color:0x6f7a8c}));
+const glow=new THREE.Mesh(new THREE.PlaneGeometry(2.4,2.4),new THREE.MeshBasicMaterial({map:blobTex(),transparent:true,depthWrite:false,color:0x6f7a8c}));
 glow.rotation.x=-Math.PI/2;glow.position.y=-0.995;
-const catcher=new THREE.Mesh(new THREE.PlaneGeometry(3,3),new THREE.ShadowMaterial({opacity:.55}));
+const catcher=new THREE.Mesh(new THREE.PlaneGeometry(3,3),new THREE.ShadowMaterial({opacity:.6}));
 catcher.rotation.x=-Math.PI/2;catcher.position.y=-0.99;catcher.receiveShadow=true;
 
-let current=null,userModel=null;
+let current=null,userModel=null,kind='task';
 const holder=new THREE.Group();scene.add(holder);
 function place(){
-  // chair is 1.6 units tall (y -1..0.6); size it to the smaller screen side and float it so its middle sits on the glass
-  const H=Math.min(hw*2*.62,hh*2*.5),s=H/1.6;
+  // chairs are 1.6 units tall with their feet at y=-1
+  let H,s;
+  if(folded){
+    // stand on the flat half, in the open corner in front of the upright half
+    H=Math.min(W*.72,Ht*1.05,Hb*1.2);s=H/1.6;
+    holder.position.set(0,s,Math.min(Hb*.42,H*.55));
+  }else{
+    H=Math.min(W*.62,(Ht+Hb)*.5);s=H/1.6;
+    holder.position.set(0,(Ht-Hb)/2+0.2*s,0.15*H);
+  }
   holder.scale.setScalar(s);
-  holder.position.set(0,0.2*s-hh*.08,0.15*H);
-  key.target.position.copy(holder.position);
-  const sc=key.shadow.camera,r=H;sc.left=-r;sc.right=r;sc.top=r;sc.bottom=-r;sc.near=1;sc.far=200;sc.updateProjectionMatrix();
+  key.position.copy(holder.position).add(V(H*.6,H*2.2,H*1.4));key.target.position.copy(holder.position);
+  rim.position.copy(holder.position).add(V(-H,H,-H*1.2));
+  const sc=key.shadow.camera,r=H;sc.left=-r;sc.right=r;sc.top=r;sc.bottom=-r;sc.near=.5;sc.far=H*8;sc.updateProjectionMatrix();
 }
-function show(kind){
-  holder.clear();holder.add(glow,catcher);
-  current=kind==='task'?taskChair():kind==='bowl'?bowlChair():userModel;
-  if(current){current.rotation.y=kind==='bowl'?0:-.55;holder.add(current)}
-  for(const[id,k]of[['m-task','task'],['m-bowl','bowl'],['m-file','file']])$(id).setAttribute('aria-pressed',k===kind);
+function show(k){
+  kind=k;holder.clear();holder.add(glow,catcher);
+  current=k==='task'?taskChair():k==='bowl'?bowlChair():userModel;
+  if(current){current.rotation.y=k==='bowl'?0:-.55;holder.add(current)}
+  for(const[id,kk]of[['m-task','task'],['m-bowl','bowl'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
   place();
 }
 const loader=new GLTFLoader();
@@ -187,7 +207,7 @@ $('file').addEventListener('change',e=>{
   status('Loading '+f.name+'…');
   const url=URL.createObjectURL(f);
   loader.load(url,gl=>{
-    const m=gl.scene,box=new THREE.Box3().setFromObject(m),size=box.getSize(new THREE.Vector3()),c=box.getCenter(new THREE.Vector3());
+    const m=gl.scene,box=new THREE.Box3().setFromObject(m),size=box.getSize(V()),c=box.getCenter(V());
     const k=1.6/Math.max(size.y,size.x*.85,size.z*.85);
     const wrap=new THREE.Group();m.position.set(-c.x,-box.min.y,-c.z);wrap.add(m);wrap.scale.setScalar(k);wrap.position.y=-1;
     const out=new THREE.Group();out.add(wrap);shadowAll(out);
@@ -196,45 +216,67 @@ $('file').addEventListener('change',e=>{
 });
 $('m-task').onclick=()=>show('task');
 $('m-bowl').onclick=()=>show('bowl');
-$('gain').oninput=e=>{gain=+e.target.value};
 
-// ---------- off-axis projection: the screen is a window, the eye is a point in front of it ----------
-function resize(){
+// ---------- the two physical panels ----------
+function defaultFold(){
+  // guess where the physical crease falls inside the page: halfway down the whole screen, minus the bars above the page
+  if(!coarse)return innerHeight/2;
+  const hidden=Math.max(0,screen.height-innerHeight),top=Math.min(hidden,60);
+  return THREE.MathUtils.clamp(screen.height/2-top,innerHeight*.3,innerHeight*.7);
+}
+function layout(){
   const w=innerWidth,h=innerHeight;
   renderer.setSize(w,h,false);
-  hw=w*CM_PER_PX/2;hh=h*CM_PER_PX/2;ez0=coarse?32:60;
-  if(!tracking)target.set(0,0,ez0),eye.copy(target);
+  foldPx=folded?(foldFrac?foldFrac*h:defaultFold()):h/2;
+  W=w*CM_PER_PX;Ht=foldPx*CM_PER_PX;Hb=(h-foldPx)*CM_PER_PX;
+  if(!tracking)resetEye();
   place();
 }
-function project(){
-  const n=.5,f=400,s=n/eye.z;
-  cam.position.copy(eye);cam.quaternion.identity();cam.updateMatrixWorld();
-  cam.projectionMatrix.makePerspective((-hw-eye.x)*s,(hw-eye.x)*s,(hh-eye.y)*s,(-hh-eye.y)*s,n,f);
+function resetEye(){
+  if(folded)target.set(0,18,Hb+24);else target.set(0,(Ht-Hb)/2,coarse?32:60);
+  eye.copy(target);
+}
+// generalized off-axis projection for a screen rectangle with corners pa (lower-left), pb (lower-right), pc (upper-left)
+const basis=new THREE.Matrix4();
+function render(pa,pb,pc,vx,vy,vw,vh){
+  const vr=pb.clone().sub(pa).normalize(),vu=pc.clone().sub(pa).normalize(),vn=V().crossVectors(vr,vu).normalize();
+  const va=pa.clone().sub(eye),vb=pb.clone().sub(eye),vc=pc.clone().sub(eye);
+  const d=-va.dot(vn);if(d<=0.5)return;
+  const n=.5,f=400,k=n/d;
+  cam.position.copy(eye);
+  cam.quaternion.setFromRotationMatrix(basis.makeBasis(vr,vu,vn));
+  cam.updateMatrixWorld();
+  cam.projectionMatrix.makePerspective(vr.dot(va)*k,vr.dot(vb)*k,vu.dot(vc)*k,vu.dot(va)*k,n,f);
   cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+  renderer.setViewport(vx,vy,vw,vh);renderer.setScissor(vx,vy,vw,vh);
+  renderer.render(scene,cam);
+}
+function draw(){
+  const w=innerWidth,h=innerHeight,x0=-W/2,x1=W/2;
+  if(folded){
+    const bh=h-foldPx;
+    render(V(x0,0,0),V(x1,0,0),V(x0,Ht,0),0,bh,w,foldPx);          // upright half (top of page)
+    render(V(x0,0,Hb),V(x1,0,Hb),V(x0,0,0),0,0,w,bh);              // flat half (bottom of page), top edge at the fold
+  }else{
+    render(V(x0,-Hb,0),V(x1,-Hb,0),V(x0,Ht,0),0,0,w,h);
+  }
 }
 
 // ---------- drag fallback + idle sway ----------
-let drag=null,lastInput=0,tracking=false;
+let drag=null,lastInput=0;
 canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,tx:target.x,ty:target.y};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
 canvas.addEventListener('pointermove',e=>{
   if(!drag||tracking)return;
-  const k=28/innerWidth;      // full-width drag = 28 cm of head movement
-  target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-18,18);
-  target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,-14,14);
+  const k=28/innerWidth;
+  target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-20,20);
+  target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,folded?3:-14,folded?40:14);
   lastInput=performance.now();
 });
 canvas.addEventListener('pointerup',()=>{drag=null});
 
-// ---------- face tracking, converted to real centimetres ----------
+// ---------- face tracking (front camera sits just above the upright half) ----------
 const video=$('v');let landmarker=null,stream=null,trim={x:0,y:0},head=null,lastVT=-1,lost=0;
-function camOffset(){
-  // where the front camera sits relative to the middle of the visible page, in cm
-  if(!coarse)return {x:0,y:hh+1.2};
-  const a=(screen.orientation?.angle??window.orientation??0)%360;
-  if(a===90)return {x:-hw-1.2,y:0};
-  if(a===270||a===-90)return {x:hw+1.2,y:0};
-  return {x:0,y:hh+1.2};
-}
+function camPos(){return folded?{x:0,y:Ht+1.2}:{x:0,y:Ht+1.2}}
 async function startCam(){
   if(stream){stopCam();return}
   status('Asking for the camera…');
@@ -250,12 +292,12 @@ async function startCam(){
     }catch(err){status('Face tracker could not load. Drag to look around.');stopCam();return}
   }
   tracking=true;$('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
-  status('Hold the phone at arm’s length');
+  status('Face the upper camera');
 }
 function stopCam(){
   stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;head=null;
   $('cam').textContent='Start camera';$('cam').classList.remove('on');$('dot').classList.remove('on');
-  target.set(0,0,ez0);status('Drag to look around');
+  resetEye();status('Drag to look around');
 }
 function track(){
   if(!tracking||!landmarker||video.readyState<2||video.currentTime===lastVT)return;
@@ -264,40 +306,51 @@ function track(){
   const p=r.faceLandmarks?.[0];
   if(!p){if(++lost>15)status('Can’t see your face');return}
   lost=0;
-  const W=video.videoWidth,Hh=video.videoHeight;
+  const vw=video.videoWidth,vh=video.videoHeight;
   const L=p[468]||p[33],R=p[473]||p[263];
-  const lx=L.x*W,ly=L.y*Hh,rx=R.x*W,ry=R.y*Hh;
-  const ipdPx=Math.hypot(lx-rx,ly-ry);
-  const fpx=Math.hypot(W,Hh)/2/Math.tan(CAM_DFOV/2);
-  const d=IPD_CM*fpx/ipdPx;                                  // distance from the camera, cm
-  const mx=(lx+rx)/2-W/2,my=(ly+ry)/2-Hh/2;
-  const o=camOffset();
-  // raw front-camera frames are not mirrored: moving right moves you left in the image
+  const lx=L.x*vw,ly=L.y*vh,rx=R.x*vw,ry=R.y*vh;
+  const fpx=Math.hypot(vw,vh)/2/Math.tan(CAM_DFOV/2);
+  const d=IPD_CM*fpx/Math.hypot(lx-rx,ly-ry);
+  const mx=(lx+rx)/2-vw/2,my=(ly+ry)/2-vh/2,o=camPos();
   head={x:-mx*d/fpx+o.x,y:-my*d/fpx+o.y,z:d};
-  target.set((head.x-trim.x)*gain,(head.y-trim.y)*gain,THREE.MathUtils.clamp(d,12,120));
+  target.set(head.x-trim.x,head.y-trim.y,THREE.MathUtils.clamp(d,10,120));
   status(Math.round(d)+' cm away');
 }
 function recenter(){
-  if(head)trim={x:head.x,y:head.y};else target.set(0,0,ez0);
+  if(head)trim={x:head.x,y:0};else resetEye();
   lastInput=performance.now();
 }
 $('cam').onclick=startCam;$('recenter').onclick=recenter;
+
+// ---------- mode + fold line ----------
+function setMode(f){
+  folded=f;store.set('mode',f?'folded':'flat');
+  $('mode').textContent=f?'Folded 90°':'Flat';
+  $('crease').style.display=f?'':'none';
+  layout();
+}
+$('mode').onclick=()=>setMode(!folded);
+$('crease').onclick=()=>{$('cal').classList.add('on');$('line').classList.add('on');$('line').style.top=foldPx+'px'};
+$('cal').addEventListener('pointermove',e=>{$('line').style.top=e.clientY+'px'});
+$('cal').addEventListener('pointerup',e=>{
+  foldFrac=e.clientY/innerHeight;store.set('fold',foldFrac);
+  $('cal').classList.remove('on');$('line').classList.remove('on');layout();
+});
 
 // ---------- loop ----------
 const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
 function frame(t){
   track();
   if(!tracking&&!drag&&!reduce&&t-lastInput>3000){
-    const k=Math.min(1,(t-lastInput-3000)/2000);
-    target.set(Math.sin(t/2000)*12*k,Math.sin(t/2900)*5*k,ez0);
+    const k=Math.min(1,(t-lastInput-3000)/2000),base=folded?18:(Ht-Hb)/2;
+    target.set(Math.sin(t/2000)*12*k,base+Math.sin(t/2900)*5*k,folded?Hb+24:(coarse?32:60));
   }
   eye.lerp(target,tracking?.55:.12);
-  project();renderer.render(scene,cam);
+  draw();
   requestAnimationFrame(frame);
 }
-addEventListener('resize',resize);
-addEventListener('orientationchange',()=>setTimeout(resize,300));
-resize();show('task');
+addEventListener('resize',layout);
+setMode(folded);show('task');
 status('Tap Start camera, or drag');
 requestAnimationFrame(frame);
 }
