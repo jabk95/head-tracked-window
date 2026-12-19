@@ -33,6 +33,12 @@ button:focus-visible,label.btn:focus-within{outline:2px solid var(--acc);outline
 .str input{width:90px;accent-color:var(--acc)}
 input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
 video{display:none}
+#tune{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 54px);transform:translateX(-50%);width:min(420px,calc(100% - 24px));background:rgba(20,21,24,.92);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-radius:18px;padding:12px 14px;display:grid;gap:6px}
+#tune[hidden]{display:none}
+.trow{display:grid;grid-template-columns:7.5em minmax(0,1fr) 3.2em;align-items:center;gap:8px;font-size:13px;color:var(--dim);min-height:36px}
+.trow input{width:100%;accent-color:var(--acc)}
+.trow b{color:var(--ink);font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+#readout{margin:2px 0;font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:center}
 #cal{position:fixed;inset:0;display:none;background:rgba(0,0,0,.55);color:var(--ink);font-weight:600;text-align:center;align-items:center;justify-content:center;padding:24px;touch-action:none}
 #cal.on{display:flex}
 #line{position:fixed;left:0;right:0;height:2px;background:var(--acc);display:none;pointer-events:none}
@@ -43,7 +49,7 @@ video{display:none}
 <div id="ui">
   <div class="seg" role="group" aria-label="Model">
     <button id="m-task" aria-pressed="true">Chair</button>
-    <button id="m-bowl" aria-pressed="false">Bowl</button>
+    <button id="m-card" aria-pressed="false">Card</button>
     <button id="m-knot" aria-pressed="false">Sculpture</button>
     <label class="btn" id="m-file" aria-pressed="false">.glb<input id="file" type="file" accept=".glb,.gltf,model/gltf-binary"></label>
   </div>
@@ -52,7 +58,16 @@ video{display:none}
     <button id="recenter">Recenter</button>
     <button id="mode">Folded 90°</button>
     <button id="crease">Set fold line</button>
+    <button id="tunebtn">Tune</button>
   </div>
+</div>
+<div id="tune" hidden>
+  <div class="trow"><span>Screen size</span><input id="t-scale" type="range" min="0.6" max="1.5" step="0.01"><b id="v-scale"></b></div>
+  <div class="trow"><span>Camera angle</span><input id="t-fov" type="range" min="50" max="100" step="1"><b id="v-fov"></b></div>
+  <div class="trow"><span>Effect</span><input id="t-gain" type="range" min="0.4" max="1.8" step="0.01"><b id="v-gain"></b></div>
+  <div class="trow"><span>Eye height</span><input id="t-yoff" type="range" min="-10" max="10" step="0.5"><b id="v-yoff"></b></div>
+  <p id="readout">Eye: –</p>
+  <div class="row"><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
 </div>
 <div id="cal">Tap right on the fold of your screen</div><div id="line"></div>
 <video id="v" playsinline muted></video>
@@ -74,9 +89,12 @@ const V=(x,y,z)=>new THREE.Vector3(x,y,z);
 // Real centimetres. The fold runs along the x axis at the origin.
 // Upper half of the screen stands up in the plane z=0 (y up); lower half lies on the table toward you (+z).
 const coarse=matchMedia('(pointer:coarse)').matches;
-const CM_PER_PX=coarse?0.0167:0.0265;
+const CM_BASE=coarse?0.0167:0.0265;
+const TUNE0={scale:1,fov:75,gain:1,yoff:0};
+let tune={...TUNE0};try{Object.assign(tune,JSON.parse(localStorage.getItem('tune')||'{}'))}catch(e){}
+const cmpx=()=>CM_BASE*tune.scale;
 const IPD_CM=6.3;
-const CAM_DFOV=75*Math.PI/180;
+
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 
 let folded=store.get('mode')!=='flat';
@@ -175,6 +193,27 @@ function sculpture(){
   knot.name='spin';
   shadowAll(g);return g;
 }
+// a standing card made of separated layers, so the parallax between them shows depth
+function layerTex(drawFn){const c=document.createElement('canvas');c.width=512;c.height=768;const g=c.getContext('2d');drawFn(g);const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;return t}
+function holoCard(){
+  const g=new THREE.Group(),w=1.05,h=1.55,y=-1+h/2;
+  const back=layerTex(g=>{const gr=g.createLinearGradient(0,0,0,768);gr.addColorStop(0,'#ffcf3a');gr.addColorStop(.55,'#ff6a1a');gr.addColorStop(1,'#7a1205');g.fillStyle=gr;g.fillRect(0,0,512,768);
+    g.translate(256,330);for(let i=0;i<24;i++){g.rotate(Math.PI/12);g.fillStyle=i%2?'rgba(255,255,255,.14)':'rgba(255,255,255,0)';g.beginPath();g.moveTo(0,0);g.lineTo(-60,-700);g.lineTo(60,-700);g.fill()}});
+  const mid=layerTex(g=>{g.fillStyle='#fff6d6';g.beginPath();g.arc(256,300,120,0,7);g.fill();
+    g.fillStyle='#3a0d06';g.beginPath();g.moveTo(0,620);g.lineTo(120,420);g.lineTo(210,520);g.lineTo(330,360);g.lineTo(512,600);g.lineTo(512,768);g.lineTo(0,768);g.fill();});
+  const front=layerTex(g=>{g.fillStyle='#14161a';g.fillRect(0,0,512,768);g.globalCompositeOperation='destination-out';
+    g.beginPath();g.roundRect(34,34,444,560,26);g.fill();g.globalCompositeOperation='source-over';
+    g.strokeStyle='#ffd84a';g.lineWidth=8;g.beginPath();g.roundRect(34,34,444,560,26);g.stroke();
+    g.fillStyle='#ffd84a';g.font='800 84px Manrope, system-ui, sans-serif';g.textAlign='center';g.fillText('HOLO',256,690);
+    g.fillStyle='#9a9ca3';g.font='600 26px Manrope, system-ui, sans-serif';g.fillText('No. 001  ·  DEPTH SERIES',256,735)});
+  const lay=(tex,z,s=1)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w*s,h*s),new THREE.MeshBasicMaterial({map:tex,transparent:true,side:THREE.DoubleSide,toneMapped:false}));m.position.set(0,y,z);g.add(m);return m};
+  lay(back,-.34,.995);lay(mid,-.15,.99);const f=lay(front,.06);f.castShadow=true;
+  // dark walls join the front frame to the back layer: a shallow shadow box
+  const wall=new THREE.MeshStandardMaterial({color:0x14161a,roughness:.5,side:THREE.DoubleSide}),D=.4,zc=.06-D/2;
+  for(const[sx,sy,rx,ry,px,py]of[[D,h,0,Math.PI/2,-w/2,y],[D,h,0,Math.PI/2,w/2,y],[w,D,Math.PI/2,0,0,y-h/2],[w,D,Math.PI/2,0,0,y+h/2]]){
+    const m=new THREE.Mesh(new THREE.PlaneGeometry(sx,sy),wall);m.rotation.set(rx,ry,0);m.position.set(px,py,zc);m.castShadow=true;g.add(m)}
+  return g;
+}
 function blobTex(){
   const c=document.createElement('canvas');c.width=c.height=128;const g=c.getContext('2d');
   const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,.6)');r.addColorStop(1,'rgba(255,255,255,0)');
@@ -205,9 +244,9 @@ function place(){
 }
 function show(k){
   kind=k;holder.clear();holder.add(glow,catcher);
-  current=k==='task'?taskChair():k==='bowl'?bowlChair():k==='knot'?sculpture():userModel;
+  current=k==='task'?taskChair():k==='bowl'?bowlChair():k==='knot'?sculpture():k==='card'?holoCard():userModel;
   if(current){current.rotation.y=k==='task'||k==='file'?-.55:0;holder.add(current)}
-  for(const[id,kk]of[['m-task','task'],['m-bowl','bowl'],['m-knot','knot'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
+  for(const[id,kk]of[['m-task','task'],['m-card','card'],['m-knot','knot'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
   place();
 }
 const loader=new GLTFLoader();
@@ -225,7 +264,7 @@ $('file').addEventListener('change',e=>{
   },undefined,()=>{status('Could not read that model. Try a .glb file.');URL.revokeObjectURL(url)});
 });
 $('m-task').onclick=()=>show('task');
-$('m-bowl').onclick=()=>show('bowl');
+$('m-card').onclick=()=>show('card');
 $('m-knot').onclick=()=>show('knot');
 
 // ---------- the two physical panels ----------
@@ -239,7 +278,7 @@ function layout(){
   const w=innerWidth,h=innerHeight;
   renderer.setSize(w,h,false);
   foldPx=folded?(foldFrac?foldFrac*h:defaultFold()):h/2;
-  W=w*CM_PER_PX;Ht=foldPx*CM_PER_PX;Hb=(h-foldPx)*CM_PER_PX;
+  W=w*cmpx();Ht=foldPx*cmpx();Hb=(h-foldPx)*cmpx();
   if(!tracking)resetEye();
   place();
 }
@@ -333,7 +372,7 @@ function track(){
   const vw=video.videoWidth,vh=video.videoHeight;
   // direction to your eyes: average of the four eye corners (steadier than the irises)
   const ids=[33,133,362,263];let ex=0,ey=0;for(const i of ids){ex+=p[i].x/4;ey+=p[i].y/4}
-  const fpx=Math.hypot(vw,vh)/2/Math.tan(CAM_DFOV/2);
+  const fpx=Math.hypot(vw,vh)/2/Math.tan(tune.fov*Math.PI/360);
   let d;
   if(m){d=-m[14]}                              // head distance in cm from MediaPipe's full-face fit
   else{const L=p[468]||p[33],R=p[473]||p[263];d=IPD_CM*fpx/Math.hypot((L.x-R.x)*vw,(L.y-R.y)*vh)}
@@ -342,8 +381,9 @@ function track(){
   // the ray through the eye point, scaled to the head's distance; raw front-camera frames are not mirrored
   const t=now/1000;
   head={x:fx.f(-mx*d/fpx+o.x,t),y:fy.f(-my*d/fpx+o.y,t),z:fz.f(d,t)};
-  target.set(head.x-trim.x,head.y-trim.y,THREE.MathUtils.clamp(head.z,10,120));
+  target.set((head.x-trim.x)*tune.gain,head.y*tune.gain+tune.yoff,THREE.MathUtils.clamp(head.z,10,120));
   status(Math.round(head.z)+' cm away');
+  $('readout').textContent=`Eye: ${target.x.toFixed(1)} across · ${target.y.toFixed(1)} up · ${target.z.toFixed(1)} out (cm)`;
 }
 function recenter(){
   if(head)trim={x:head.x,y:0};else resetEye();
@@ -365,6 +405,15 @@ $('cal').addEventListener('pointerup',e=>{
   foldFrac=e.clientY/innerHeight;store.set('fold',foldFrac);
   $('cal').classList.remove('on');$('line').classList.remove('on');layout();
 });
+
+// ---------- tuning ----------
+const keys=['scale','fov','gain','yoff'],fmt={scale:v=>v.toFixed(2)+'×',fov:v=>v+'°',gain:v=>v.toFixed(2)+'×',yoff:v=>(v>0?'+':'')+v+' cm'};
+function syncTune(){for(const k of keys){$('t-'+k).value=tune[k];$('v-'+k).textContent=fmt[k](+tune[k])}}
+for(const k of keys)$('t-'+k).addEventListener('input',e=>{tune[k]=+e.target.value;$('v-'+k).textContent=fmt[k](tune[k]);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(err){};if(k==='scale')layout()});
+$('tunebtn').onclick=()=>{$('tune').hidden=!$('tune').hidden};
+$('t-done').onclick=()=>{$('tune').hidden=true};
+$('t-reset').onclick=()=>{tune={...TUNE0};try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){};syncTune();layout()};
+syncTune();
 
 // ---------- loop ----------
 const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
