@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Head-tracked 3D window</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Hologram">
 <meta name="claude:search" content="A head-tracked 3D hologram viewer: a chair floats in a black void in and in front of the screen, and the view shifts as your head moves, using face tracking from the front camera or dragging as a fallback. Pick a built-in task chair or bowl chair, or load your own GLB model. Similar to off-axis projection or 'fish tank VR' parallax demos.">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700&display=swap" rel="stylesheet">
 <style>
@@ -39,6 +43,7 @@ video{display:none}
 .trow input{width:100%;accent-color:var(--acc)}
 .trow b{color:var(--ink);font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
 #ruler{display:grid;gap:4px;font-size:12px;color:var(--dim)}#bar{display:block;height:8px;border-radius:2px;background:var(--acc)}
+.tip{margin:0 0 4px;font-size:12px;color:var(--dim)}
 #readout{margin:2px 0;font-size:13px;color:var(--ink);font-variant-numeric:tabular-nums;text-align:center}
 #ui,#top{transition:opacity .25s}
 body.clean #ui,body.clean #top,body.clean #tune{opacity:0;pointer-events:none}
@@ -65,13 +70,16 @@ body.clean #ui,body.clean #top,body.clean #tune{opacity:0;pointer-events:none}
   </div>
 </div>
 <div id="tune" hidden>
+  <p class="tip" id="fsTip">Best fit: Share → Add to Home Screen, then open it from there. Full screen lets it find the fold exactly.</p>
+  <div class="trow"><span>Fold angle</span><input id="t-hinge" type="range" min="75" max="180" step="1"><b id="v-hinge"></b></div>
+  <div class="row"><button id="t-auto">Fold from sensor</button><button id="t-flip">Flip left/right</button></div>
+  <div class="trow"><span>Parallax</span><input id="t-gain" type="range" min="0.3" max="1.6" step="0.01"><b id="v-gain"></b></div>
+  <div class="trow"><span>Camera pitch</span><input id="t-pitch" type="range" min="0" max="45" step="0.5"><b id="v-pitch"></b></div>
+  <div class="trow"><span>Side trim</span><input id="t-trim" type="range" min="-8" max="8" step="0.1"><b id="v-trim"></b></div>
   <div id="ruler"><i id="bar"></i><span>Screen size: make this bar exactly 5 cm on a ruler</span></div>
-  <div class="trow"><span>Screen size</span><input id="t-scale" type="range" min="0.6" max="1.5" step="0.01"><b id="v-scale"></b></div>
-  <div class="trow"><span>Distance</span><input id="t-dist" type="range" min="0.5" max="2" step="0.01"><b id="v-dist"></b></div>
-  <div class="trow"><span>Effect</span><input id="t-gain" type="range" min="0.4" max="1.8" step="0.01"><b id="v-gain"></b></div>
-  <div class="trow"><span>Eye height</span><input id="t-yoff" type="range" min="-25" max="25" step="0.5"><b id="v-yoff"></b></div>
+  <div class="trow" id="scaleRow"><span>Screen size</span><input id="t-scale" type="range" min="0.6" max="1.5" step="0.01"><b id="v-scale"></b></div>
   <p id="readout">Eye: –</p>
-  <div class="row"><button id="t-30">Set 30 cm</button><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
+  <div class="row"><button id="t-reset">Reset</button><button id="t-done">Done</button></div>
 </div>
 <div id="cal">Tap right on the fold of your screen</div><div id="line"></div>
 <video id="v" playsinline muted></video>
@@ -86,47 +94,51 @@ import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
 {
+// Ported from Ghostlight (github.com/nyllon-software/ghostlight, MIT): folded two-panel stage geometry,
+// panel-camera eye triangulation, seated auto-center with relative tracking, one-euro + spring smoothing,
+// ergonomic cushion and clamps, safe stage envelope, dotted deep-room floor with pedestal ring.
+// Units: centimetres. Origin at the middle of the fold. +X right, +Y up off the flat half, +Z toward you.
 const $=id=>document.getElementById(id);
 const status=t=>{$('status').textContent=t};
-const V=(x,y,z)=>new THREE.Vector3(x,y,z);
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const clamp=THREE.MathUtils.clamp,D2R=Math.PI/180;
+const ss=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t)};
 
-// Real centimetres. The fold runs along the x axis at the origin.
-// Upper half of the screen stands up in the plane z=0 (y up); lower half lies on the table toward you (+z).
 const coarse=matchMedia('(pointer:coarse)').matches;
 const CM_BASE=coarse?0.0167:0.0265;
-const TUNE0={scale:1,dist:1,gain:1,yoff:0,xoff:0};
-let view={x:0,el:30,r:40};try{Object.assign(view,JSON.parse(localStorage.getItem('view')||'{}'))}catch(e){}
-const saveView=()=>{try{localStorage.setItem('view',JSON.stringify(view))}catch(e){}};
-const viewPt=()=>{const a=view.el*Math.PI/180;return V(view.x,view.r*Math.sin(a),view.r*Math.cos(a))};
-let tune={...TUNE0};try{Object.assign(tune,JSON.parse(localStorage.getItem('tune')||'{}'))}catch(e){}
-const cmpx=()=>CM_BASE*tune.scale;
-const EYE_W_CM=9.0;   // outer eye corner to outer eye corner, typical adult; 'Distance' calibrates it
-const FPX_GUESS=0.9;  // focal length as a fraction of the frame diagonal; cancels out of side-to-side position
-
+const DUO={w:11.093,h:15.772,ratio:2670/1878};        // inner display: 1878 x 2670 px at 430 ppi
+const sMin=Math.min(screen.width,screen.height),sMax=Math.max(screen.width,screen.height);
+const isDuo=Math.abs(sMax/sMin-DUO.ratio)<0.035;
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 
+// Ghostlight's shipped defaults
+const TUNE0={scale:1,hinge:90,hingeAuto:true,gain:0.8,pitch:22.9,pitchAuto:true,trim:0,flip:false};
+const HFOV=72,IPD=6.3;                                   // camera horizontal FOV (long side), pupil distance
+const NEUTRAL=V(0,16.8,44);                              // seated resting eye
+let tune={...TUNE0};try{Object.assign(tune,JSON.parse(store.get('tune2')||'{}'))}catch(e){}
+const saveTune=()=>store.set('tune2',JSON.stringify(tune));
+let view={dx:0,dd:0,fx:0,fy:0};try{Object.assign(view,JSON.parse(store.get('view2')||'{}'))}catch(e){}
+const saveView=()=>store.set('view2',JSON.stringify(view));
 let folded=store.get('mode')!=='flat';
-let foldFrac=parseFloat(store.get('fold'))||null;   // fold position as a fraction of page height
-let W=6,Ht=7,Hb=7,foldPx=400,tracking=false;
+let foldFrac=parseFloat(store.get('fold'))||null;
+let W=11,Ht=7.9,Hb=7.9,wallPhys=7.9,foldPx=400,foldSrc='guess',tracking=false,sensorHinge=null;
+const cmpx=()=>(isDuo?DUO.w/innerWidth:CM_BASE)*tune.scale;
 
+// ---------- renderer ----------
 const canvas=$('c');
 const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
-renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setPixelRatio(Math.min(devicePixelRatio,3));
 renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
-renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.25;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.2;
 renderer.setScissorTest(true);
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x000000);
 const pmrem=new THREE.PMREMGenerator(renderer);
-scene.environment=pmrem.fromScene(new RoomEnvironment(),0.04).texture;
-scene.environmentIntensity=.7;
+scene.environment=pmrem.fromScene(new RoomEnvironment(),0.04).texture;scene.environmentIntensity=.6;
 const cam=new THREE.PerspectiveCamera();
-
 const key=new THREE.DirectionalLight(0xffffff,2.4);
-key.castShadow=true;key.shadow.mapSize.set(1024,1024);key.shadow.radius=8;key.shadow.bias=-0.0008;
-const rim=new THREE.DirectionalLight(0xbfd4ff,2.2);
+key.castShadow=true;key.shadow.mapSize.set(2048,2048);key.shadow.radius=4;key.shadow.bias=-0.0006;key.shadow.normalBias=.02;
+const rim=new THREE.DirectionalLight(0xbfd4ff,1.6);
 scene.add(key,key.target,rim,new THREE.HemisphereLight(0xffffff,0x000000,.35));
-
-const eye=V(0,15,30),target=V(0,15,30);
 
 function meshTex(){
   const c=document.createElement('canvas');c.width=c.height=64;const g=c.getContext('2d');
@@ -142,9 +154,9 @@ const M={
   cushion:new THREE.MeshStandardMaterial({color:0xe2543a,roughness:.85}),
 };
 
+
 const shadowAll=o=>o.traverse(m=>{if(m.isMesh){m.castShadow=true;m.receiveShadow=true}});
 const add=(g,geo,mat,x=0,y=0,z=0)=>{const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);g.add(m);return m};
-
 // chairs are built with the floor at y=-1, about 1.6 tall
 function taskChair(){
   const g=new THREE.Group();
@@ -222,40 +234,83 @@ function holoCard(){
     const m=new THREE.Mesh(new THREE.PlaneGeometry(sx,sy),wall);m.rotation.set(rx,ry,0);m.position.set(px,py,zc);m.castShadow=true;g.add(m)}
   return g;
 }
-function blobTex(){
+
+
+// ---------- stage geometry (FoldedStageGeometry) ----------
+const G={up:V(0,1,0),nrm:V(0,0,1),right:V(1,0,0),pivot:V(0,0,3.3),hinge:90};
+function hingeDeg(){return clamp(tune.hingeAuto&&sensorHinge!=null?sensorHinge:tune.hinge,75,180)}
+function updateGeom(){
+  G.hinge=hingeDeg();const th=G.hinge*D2R;
+  G.up.set(0,Math.sin(th),Math.cos(th));      // up the upright half, leaning back past 90°
+  G.nrm.set(0,-Math.cos(th),Math.sin(th));    // out of the upright half toward you
+  G.pivot.set(0,0,Hb*.42);
+}
+
+// ---------- dotted deep-room floor, pool glow, pedestal ring ----------
+function dotTexture(){
+  const n=64,c=document.createElement('canvas');c.width=c.height=n;const g=c.getContext('2d');
+  g.fillStyle='#000';g.fillRect(0,0,n,n);g.fillStyle='#fff';g.beginPath();g.arc(n/2,n/2,n*.164,0,7);g.fill();   // 1.05 mm dot on 6.4 mm pitch
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.anisotropy=renderer.capabilities.getMaxAnisotropy();t.colorSpace=THREE.SRGBColorSpace;return t;
+}
+function radialTex(){
   const c=document.createElement('canvas');c.width=c.height=128;const g=c.getContext('2d');
-  const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,.6)');r.addColorStop(1,'rgba(255,255,255,0)');
+  const r=g.createRadialGradient(64,64,0,64,64,64);r.addColorStop(0,'rgba(255,255,255,1)');r.addColorStop(1,'rgba(255,255,255,0)');
   g.fillStyle=r;g.fillRect(0,0,128,128);return new THREE.CanvasTexture(c);
 }
-const glow=new THREE.Mesh(new THREE.PlaneGeometry(2.4,2.4),new THREE.MeshBasicMaterial({map:blobTex(),transparent:true,depthWrite:false,color:0x6f7a8c}));
-glow.rotation.x=-Math.PI/2;glow.position.y=-0.995;
-const catcher=new THREE.Mesh(new THREE.PlaneGeometry(3,3),new THREE.ShadowMaterial({opacity:.6}));
-catcher.rotation.x=-Math.PI/2;catcher.position.y=-0.99;catcher.receiveShadow=true;
+const DOTS=dotTexture(),RADIAL=radialTex(),PITCH=.64;
+const stage=new THREE.Group();scene.add(stage);
+let glowR=2.9;
+function buildStage(){
+  stage.clear();if(!folded)return;
+  const zB=-24,zF=Hb,depth=zF-zB,width=60;
+  const geo=new THREE.PlaneGeometry(width,depth,120,Math.ceil(depth*2));
+  geo.rotateX(-Math.PI/2);geo.translate(0,0,(zB+zF)/2);
+  const pos=geo.attributes.position,col=new Float32Array(pos.count*3);
+  for(let i=0;i<pos.count;i++){
+    const x=pos.getX(i),z=pos.getZ(i);
+    const horizon=ss(24,8,Math.hypot(x,z-2.5)),rear=ss(-22,-2,z),front=1-ss(zF-1,zF-.1,z);
+    const f=horizon*(.25+.75*rear)*front;col[i*3]=col[i*3+1]=col[i*3+2]=f;
+  }
+  geo.setAttribute('color',new THREE.BufferAttribute(col,3));
+  const tex=DOTS.clone();tex.needsUpdate=true;tex.repeat.set(width/PITCH,depth/PITCH);
+  tex.offset.set(((width/2)/PITCH)%1,((zF)/PITCH)%1);
+  const floor=new THREE.Mesh(geo,new THREE.MeshLambertMaterial({map:tex,vertexColors:true,color:0xd6e4ff,toneMapped:false}));
+  floor.receiveShadow=true;stage.add(floor);
+  const p=G.pivot;
+  const pool=new THREE.Mesh(new THREE.PlaneGeometry(glowR*3.2,glowR*3.2),new THREE.MeshBasicMaterial({map:RADIAL,color:0x8fbdf5,transparent:true,opacity:.22,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false}));
+  pool.rotation.x=-Math.PI/2;pool.position.set(p.x,.02,p.z);stage.add(pool);
+  const rr=glowR*.92;
+  const ring=new THREE.Mesh(new THREE.RingGeometry(rr-.07,rr+.07,128),new THREE.MeshBasicMaterial({color:0x9edcff,transparent:true,opacity:.6,blending:THREE.AdditiveBlending,depthWrite:false,toneMapped:false}));
+  ring.rotation.x=-Math.PI/2;ring.position.set(p.x,.03,p.z);stage.add(ring);
+}
 
+// ---------- the object, fitted into Ghostlight's safe sculpture envelope ----------
 let current=null,userModel=null,kind='task';
 const holder=new THREE.Group();scene.add(holder);
 function place(){
-  // chairs are 1.6 units tall with their feet at y=-1
-  let H,s;
+  if(!current)return;
+  holder.scale.setScalar(1);holder.position.set(0,0,0);holder.updateMatrixWorld(true);
+  const box=new THREE.Box3().setFromObject(current),size=box.getSize(V()),c=box.getCenter(V());
   if(folded){
-    // stand on the flat half, in the open corner in front of the upright half
-    H=Math.min(W*.8,Ht*1.25,Hb*1.1);s=H/1.6;
-    holder.position.set(0,s,Hb*.5);
+    const p=G.pivot,halfX=Math.min(2.6,W/2-.8),maxY=Math.min(5.2,wallPhys*.72),halfZ=Math.max(1,Math.min(2.6,p.z-.6,Hb-p.z-.8));
+    const s=Math.min(2*halfX/size.x,maxY/size.y,2*halfZ/size.z);
+    holder.scale.setScalar(s);holder.position.set(p.x-c.x*s,-box.min.y*s,p.z-c.z*s);
+    glowR=Math.max(2.2,Math.hypot(size.x,size.z)*s*.5*1.05);
   }else{
-    H=Math.min(W*.62,(Ht+Hb)*.5);s=H/1.6;
-    holder.position.set(0,(Ht-Hb)/2+0.2*s,0.15*H);
+    const s=Math.min(W*.62,(Ht+Hb)*.5)/size.y;
+    holder.scale.setScalar(s);holder.position.set(-c.x*s,(Ht-Hb)/2-c.y*s,3-c.z*s);
   }
-  holder.scale.setScalar(s);
-  key.position.copy(holder.position).add(V(H*.6,H*2.2,H*1.4));key.target.position.copy(holder.position);
-  rim.position.copy(holder.position).add(V(-H,H,-H*1.2));
-  const sc=key.shadow.camera,r=H;sc.left=-r;sc.right=r;sc.top=r;sc.bottom=-r;sc.near=.5;sc.far=H*8;sc.updateProjectionMatrix();
+  const at=folded?G.pivot.clone().setY(2):holder.position.clone();
+  key.position.copy(at).add(V(.28,.90,.42).normalize().multiplyScalar(20));   // Ghostlight's default key light directionkey.target.position.copy(at);
+  rim.position.copy(at).add(V(-10,1.2,-12));   // low back light: outlines the object, barely touches the floor, so shadows stay dark
+  const sc=key.shadow.camera;sc.left=sc.bottom=-10;sc.right=sc.top=10;sc.near=.5;sc.far=60;sc.updateProjectionMatrix();
 }
 function show(k){
-  kind=k;holder.clear();holder.add(glow,catcher);
-  current=k==='task'?taskChair():k==='bowl'?bowlChair():k==='knot'?sculpture():k==='card'?holoCard():userModel;
+  kind=k;holder.clear();
+  current=k==='task'?taskChair():k==='card'?holoCard():k==='knot'?sculpture():userModel;
   if(current){current.rotation.y=k==='task'||k==='file'?-.55:0;holder.add(current)}
   for(const[id,kk]of[['m-task','task'],['m-card','card'],['m-knot','knot'],['m-file','file']])$(id).setAttribute('aria-pressed',kk===k);
-  place();
+  place();buildStage();
 }
 const loader=new GLTFLoader();
 const draco=new DRACOLoader();draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/gltf/');loader.setDRACOLoader(draco);
@@ -263,214 +318,258 @@ $('file').addEventListener('change',e=>{
   const f=e.target.files[0];if(!f)return;
   status('Loading '+f.name+'…');
   const url=URL.createObjectURL(f);
-  loader.load(url,gl=>{
-    const m=gl.scene,box=new THREE.Box3().setFromObject(m),size=box.getSize(V()),c=box.getCenter(V());
-    const k=1.6/Math.max(size.y,size.x*.85,size.z*.85);
-    const wrap=new THREE.Group();m.position.set(-c.x,-box.min.y,-c.z);wrap.add(m);wrap.scale.setScalar(k);wrap.position.y=-1;
-    const out=new THREE.Group();out.add(wrap);shadowAll(out);
-    userModel=out;show('file');URL.revokeObjectURL(url);status(f.name+' loaded');
-  },undefined,()=>{status('Could not read that model. Try a .glb file.');URL.revokeObjectURL(url)});
+  loader.load(url,gl=>{const out=new THREE.Group();out.add(gl.scene);shadowAll(out);userModel=out;show('file');URL.revokeObjectURL(url);status(f.name+' loaded')},
+    undefined,()=>{status('Could not read that model. Try a .glb file.');URL.revokeObjectURL(url)});
 });
-$('m-task').onclick=()=>show('task');
-$('m-card').onclick=()=>show('card');
-$('m-knot').onclick=()=>show('knot');
+$('m-task').onclick=()=>show('task');$('m-card').onclick=()=>show('card');$('m-knot').onclick=()=>show('knot');
 
-// ---------- the two physical panels ----------
-function defaultFold(){
-  // guess where the physical crease falls inside the page: halfway down the whole screen, minus the bars above the page
-  if(!coarse)return innerHeight/2;
-  const hidden=Math.max(0,screen.height-innerHeight),top=Math.min(hidden,60);
-  return THREE.MathUtils.clamp(screen.height/2-top,innerHeight*.3,innerHeight*.7);
-}
-const grid=new THREE.Group();scene.add(grid);
-function buildGrid(){
-  grid.clear();if(!folded)return;
-  const p=[],step=1,x0=-W/2,x1=W/2;
-  for(let x=Math.ceil(x0);x<=x1;x+=step)p.push(x,.002,0,x,.002,Hb, x,0,-.002,x,Ht,-.002);
-  for(let z=0;z<=Hb;z+=step)p.push(x0,.002,z,x1,.002,z);
-  for(let y=step;y<=Ht;y+=step)p.push(x0,y,-.002,x1,y,-.002);
-  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p,3));
-  grid.add(new THREE.LineSegments(g,new THREE.LineBasicMaterial({color:0x30333b})));
+// ---------- layout: where the fold is, how big the halves are ----------
+function segmentFold(){
+  try{const s=window.viewport?.segments;if(s&&s.length===2&&s[1].top>s[0].top)return (s[0].bottom+s[1].top)/2}catch(e){}
+  return null;
 }
 function layout(){
-  const w=innerWidth,h=innerHeight;
-  renderer.setSize(w,h,false);
-  foldPx=folded?(foldFrac?foldFrac*h:defaultFold()):h/2;
-  W=w*cmpx();Ht=foldPx*cmpx();Hb=(h-foldPx)*cmpx();
-  if(!tracking)resetEye();
-  buildGrid();place();
+  const w=innerWidth,h=innerHeight;renderer.setSize(w,h,false);
+  const full=h>=screen.height-4;
+  if(!folded){foldPx=h/2;foldSrc='–'}
+  else{
+    const seg=segmentFold();
+    if(seg){foldPx=seg;foldSrc='system'}
+    else if(full&&isDuo){foldPx=h/2;foldSrc='full screen'}
+    else if(foldFrac){foldPx=foldFrac*h;foldSrc='you set it'}
+    else{const top=Math.min(Math.max(0,screen.height-h),59);foldPx=clamp(screen.height/2-top,h*.3,h*.7);foldSrc='guess'}
+  }
+  const k=cmpx();W=w*k;Ht=foldPx*k;Hb=(h-foldPx)*k;
+  wallPhys=isDuo?DUO.h/2:Ht+.6;
+  $('crease').style.display=folded&&foldSrc!=='system'&&foldSrc!=='full screen'?'':'none';
+  $('fsTip').style.display=folded&&!full?'':'none';
+  $('ruler').style.display=$('scaleRow').style.display=isDuo?'none':'';
+  updateGeom();place();buildStage();
+  if(!tracking){target.copy(restingEye());spring.reset(target)}
 }
-function resetEye(){
-  if(folded)target.copy(viewPt());else target.set(0,(Ht-Hb)/2,coarse?32:60);
-  eye.copy(target);
-}
-// generalized off-axis projection for a screen rectangle with corners pa (lower-left), pb (lower-right), pc (upper-left)
+
+// ---------- off-axis projection per panel (PanelProjection, Kooima) ----------
 const basis=new THREE.Matrix4();
 function render(pa,pb,pc,vx,vy,vw,vh){
   const vr=pb.clone().sub(pa).normalize(),vu=pc.clone().sub(pa).normalize(),vn=V().crossVectors(vr,vu).normalize();
   const va=pa.clone().sub(eye),vb=pb.clone().sub(eye),vc=pc.clone().sub(eye);
-  const d=-va.dot(vn);if(d<=0.5)return;
+  const d=-va.dot(vn);if(d<=.5)return;
   const n=.5,f=400,k=n/d;
-  cam.position.copy(eye);
-  cam.quaternion.setFromRotationMatrix(basis.makeBasis(vr,vu,vn));
-  cam.updateMatrixWorld();
+  cam.position.copy(eye);cam.quaternion.setFromRotationMatrix(basis.makeBasis(vr,vu,vn));cam.updateMatrixWorld();
   cam.projectionMatrix.makePerspective(vr.dot(va)*k,vr.dot(vb)*k,vu.dot(vc)*k,vu.dot(va)*k,n,f);
   cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
-  renderer.setViewport(vx,vy,vw,vh);renderer.setScissor(vx,vy,vw,vh);
-  renderer.render(scene,cam);
+  renderer.setViewport(vx,vy,vw,vh);renderer.setScissor(vx,vy,vw,vh);renderer.render(scene,cam);
 }
 function draw(){
   const w=innerWidth,h=innerHeight,x0=-W/2,x1=W/2;
   if(folded){
-    const bh=h-foldPx;
-    render(V(x0,0,0),V(x1,0,0),V(x0,Ht,0),0,bh,w,foldPx);          // upright half (top of page)
-    render(V(x0,0,Hb),V(x1,0,Hb),V(x0,0,0),0,0,w,bh);              // flat half (bottom of page), top edge at the fold
-  }else{
-    render(V(x0,-Hb,0),V(x1,-Hb,0),V(x0,Ht,0),0,0,w,h);
-  }
+    const pa=V(x0,0,0),pb=V(x1,0,0),pc=pa.clone().addScaledVector(G.up,Ht);
+    render(pa,pb,pc,0,h-foldPx,w,foldPx);                       // upright half: top of the page
+    render(V(x0,0,Hb),V(x1,0,Hb),V(x0,0,0),0,0,w,h-foldPx);     // flat half: bottom of the page, top edge at the fold
+  }else render(V(x0,-Hb,0),V(x1,-Hb,0),V(x0,Ht,0),0,0,w,h);
 }
 
-// ---------- drag fallback + idle sway ----------
-let drag=null,lastInput=0;
-canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,tx:target.x,ty:target.y,vx:view.x,el:view.el};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
-canvas.addEventListener('pointermove',e=>{
-  if(!drag||tracking)return;
-  const k=28/innerWidth;
-  if(folded){
-    view.x=THREE.MathUtils.clamp(drag.vx-(e.clientX-drag.x)*k,-20,20);
-    view.el=THREE.MathUtils.clamp(drag.el-(e.clientY-drag.y)*.15,8,80);
-    target.copy(viewPt());viewHint();
-  }else{
-    target.x=THREE.MathUtils.clamp(drag.tx-(e.clientX-drag.x)*k,-20,20);
-    target.y=THREE.MathUtils.clamp(drag.ty+(e.clientY-drag.y)*k,-14,14);
-  }
-  lastInput=performance.now();
-});
-canvas.addEventListener('pointerup',e=>{if(drag&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6)document.body.classList.toggle('clean');else if(drag&&folded&&!tracking)saveView();drag=null;if(!tracking&&folded)viewHint()});
-function viewHint(){const p=viewPt();status(`No camera · eye ${Math.round(p.y)} cm up, ${Math.round(p.z)} cm out. Drag up/down until it stands straight. Tap to hide controls`)}
+// ---------- viewpoint: seated resting eye (PosePredictor.seatedRestingEye) ----------
+function restingEye(){
+  if(!folded)return V(view.fx+tune.trim,view.fy+(Ht-Hb)/2,coarse?32:60);
+  const p=G.pivot,rel=NEUTRAL.clone().sub(p);
+  const d=(-1.1+view.dd)*D2R,c=Math.cos(d),s=Math.sin(d);
+  return V(p.x+rel.x+clamp(tune.trim,-8,8)+view.dx,p.y+c*rel.y-s*rel.z,p.z+s*rel.y+c*rel.z);
+}
+// ergonomic tanh cushion and hard clamps (applyErgonomicViewpointCushion, clampEyePosition)
+function cushion(e,r){
+  const x=r.x+17.5*Math.tanh((e.x-r.x)/17.5);
+  const ry=clamp(r.y,13.5,37),dy=e.y-ry,y=dy>=0?ry+Math.max(38-ry,1)*Math.tanh(dy/Math.max(38-ry,1)):ry+Math.max(ry-12.5,1)*Math.tanh(dy/Math.max(ry-12.5,1));
+  const rz=clamp(r.z,30,63),dz=e.z-rz,z=dz>=0?rz+Math.max(65-rz,2)*Math.tanh(dz/Math.max(65-rz,2)):rz+Math.max(rz-28,2)*Math.tanh(dz/Math.max(rz-28,2));
+  return V(x,y,z);
+}
+function clampEye(e){
+  if(e.y<9)e.y=9;
+  const wd=e.dot(G.nrm);if(wd<14)e.addScaledVector(G.nrm,14-wd);
+  if(e.y<9)e.y=9;
+  return e;
+}
 
-// ---------- face tracking (front camera sits just above the upright half) ----------
-const video=$('v');let landmarker=null,stream=null,anchor=null,head=null,lastVT=-1,lost=0;
-function camPos(){return folded?{x:0,y:Ht+1.2}:{x:0,y:Ht+1.2}}
+// ---------- smoothing: one-euro per axis, then a critically damped spring (omega 20) ----------
+class OneEuro{
+  constructor(minCut,beta,dCut=1){Object.assign(this,{minCut,beta,dCut,x:null,dx:0,t:0})}
+  a(cut,dt){const r=2*Math.PI*cut*dt;return r/(r+1)}
+  f(v,t){if(this.x===null){this.x=v;this.t=t;return v}
+    const dt=Math.max(1e-3,t-this.t);this.t=t;
+    this.dx+=this.a(this.dCut,dt)*((v-this.x)/dt-this.dx);
+    this.x+=this.a(this.minCut+this.beta*Math.abs(this.dx),dt)*(v-this.x);return this.x}
+}
+const spring={p:V(),v:V(),reset(t){this.p.copy(t);this.v.set(0,0,0)},
+  step(t,dt){dt=Math.min(dt,1);const w=20,e=Math.exp(-w*dt),x0=this.p.clone().sub(t),c=this.v.clone().addScaledVector(x0,w);
+    this.p.copy(t).add(x0.addScaledVector(c,dt).multiplyScalar(e));this.v.copy(this.v.clone().addScaledVector(c,-w*dt).multiplyScalar(e));return this.p}};
+// mm-based betas from Ghostlight (0.006/mm xy, 0.003/mm z) expressed per cm
+let fX,fY,fZ;const resetFilters=()=>{fX=new OneEuro(.65,.06);fY=new OneEuro(.65,.06);fZ=new OneEuro(.40,.03)};resetFilters();
+const eye=V(),target=V();
+
+// ---------- camera → eye (VisionEyeTriangulator) and camera → stage (cameraToStageTransform) ----------
+function camEye(p,vw,vh){
+  const L={x:(p[33].x+p[133].x)/2,y:(p[33].y+p[133].y)/2},R={x:(p[362].x+p[263].x)/2,y:(p[362].y+p[263].y)/2};
+  const ipdPx=Math.max(4,Math.hypot((R.x-L.x)*vw,(R.y-L.y)*vh));
+  const f=(Math.max(vw,vh)/2)/Math.tan(HFOV*D2R/2);
+  const z=clamp(f*IPD/ipdPx,16,115);
+  const dx=((L.x+R.x)/2-.5)*vw,dy=((L.y+R.y)/2-.5)*vh;
+  const s=tune.flip?1:-1;                 // camera frames are not mirrored: leaning right moves you left in the image
+  return V(s*(dx/f)*z,-(dy/f)*z,z);        // +X screen right, +Y screen up, +Z out toward you
+}
+const effPitch=()=>tune.pitchAuto?clamp(G.hinge-90-6.1,0,45):tune.pitch;
+function camToStageDir(v){
+  if(!folded)return v.clone();
+  const a=effPitch()*D2R,cp=Math.cos(a),sp=Math.sin(a);
+  const c1=G.up.clone().multiplyScalar(cp).addScaledVector(G.nrm,sp),c2=G.up.clone().multiplyScalar(-sp).addScaledVector(G.nrm,cp);
+  return G.right.clone().multiplyScalar(v.x).addScaledVector(c1,v.y).addScaledVector(c2,v.z);
+}
+
+// ---------- fold angle from the motion sensor (the camera half stands up) ----------
+function onOrient(e){
+  if(e.beta==null)return;const b=e.beta;
+  if(b>12&&b<110){const h=180-b;sensorHinge=sensorHinge==null?h:sensorHinge+(h-sensorHinge)*.08}
+}
+let sensorOn=false;
+function enableSensor(){
+  if(sensorOn)return;
+  const go=()=>{addEventListener('deviceorientation',onOrient);sensorOn=true};
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function')
+      DeviceOrientationEvent.requestPermission().then(r=>{if(r==='granted')go()}).catch(()=>{});
+    else go();
+  }catch(e){}
+}
+
+// ---------- tracking with seated auto-center: lock onto you once you hold still, then track only your movement ----------
+const video=$('v');let landmarker=null,stream=null,anchor=null,calm=[],lastVT=-1,lastSeen=0,lastCam=null;
 async function startCam(){
+  enableSensor();                          // must run inside the tap, before any await
   if(stream){stopCam();return}
   status('Asking for the camera…');
-  try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false})}
-  catch(err){stream=null;status(isSecureContext?'Camera blocked here. Drag to look around.':'Camera needs https. Drag to look around.');return}
+  try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480},frameRate:{ideal:60}},audio:false})}
+  catch(err){stream=null;status(isSecureContext?'Camera blocked here. Drag to set your viewpoint.':'Camera needs https.');return}
   video.srcObject=stream;await video.play();
   if(!landmarker){
     status('Loading face tracker…');
     try{
       const {FaceLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
       const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-      landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1,outputFacialTransformationMatrixes:true});
-    }catch(err){status('Face tracker could not load. Drag to look around.');stopCam();return}
+      landmarker=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'GPU'},runningMode:'VIDEO',numFaces:1});
+    }catch(err){status('Face tracker could not load. Drag to set your viewpoint.');stopCam();return}
   }
-  anchor=target.clone();
-  tracking=true;$('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
-  status('Face the upper camera');
+  tracking=true;anchor=null;calm=[];resetFilters();
+  $('cam').textContent='Stop camera';$('cam').classList.add('on');$('dot').classList.add('on');
+  status('Sit how you will watch and hold still…');
 }
 function stopCam(){
-  stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;head=null;fx=new OneEuro();fy=new OneEuro();fz=new OneEuro(.6,.02);
+  stream?.getTracks().forEach(t=>t.stop());stream=null;tracking=false;anchor=null;
   $('cam').textContent='Start camera';$('cam').classList.remove('on');$('dot').classList.remove('on');
-  resetEye();if(folded)viewHint();else status('Drag to look around');
+  target.copy(restingEye());hint();
 }
-// one-euro filter: heavy smoothing when still, light smoothing when moving (Casiez et al. 2012)
-class OneEuro{
-  constructor(minCut=1.0,beta=0.04,dCut=1.0){Object.assign(this,{minCut,beta,dCut,x:null,dx:0,t:0})}
-  a(cut,dt){const r=2*Math.PI*cut*dt;return r/(r+1)}
-  f(v,t){
-    if(this.x===null){this.x=v;this.t=t;return v}
-    const dt=Math.max(1e-3,t-this.t);this.t=t;
-    const dx=(v-this.x)/dt;this.dx+=this.a(this.dCut,dt)*(dx-this.dx);
-    const cut=this.minCut+this.beta*Math.abs(this.dx);
-    this.x+=this.a(cut,dt)*(v-this.x);return this.x;
-  }
-}
-let rawD=0,fx=new OneEuro(),fy=new OneEuro(),fz=new OneEuro(.6,.02);
-function track(){
+function track(now){
   if(!tracking||!landmarker||video.readyState<2||video.currentTime===lastVT)return;
   lastVT=video.currentTime;
-  const now=performance.now(),r=landmarker.detectForVideo(video,now);
-  const p=r.faceLandmarks?.[0],m=r.facialTransformationMatrixes?.[0]?.data;
-  if(!p){if(++lost>15)status('Can’t see your face');return}
-  lost=0;
-  const vw=video.videoWidth,vh=video.videoHeight;
-  // eye centre = average of the four eye corners; size = outer corner to outer corner (wider = steadier than the irises)
-  const ids=[33,133,362,263];let ex=0,ey=0;for(const i of ids){ex+=p[i].x/4;ey+=p[i].y/4}
-  let wPx=Math.hypot((p[33].x-p[263].x)*vw,(p[33].y-p[263].y)*vh);
-  if(m)wPx/=Math.max(.6,Math.hypot(m[0],m[1]));   // undo the shrink when you turn your head
-  const k=EYE_W_CM*tune.dist/wPx;                      // cm per camera pixel at your face
-  const fpx=Math.hypot(vw,vh)*FPX_GUESS;
-  rawD=fpx*k;
-  const d=rawD;if(!(d>5&&d<200))return;
-  const mx=ex*vw-vw/2,my=ey*vh-vh/2,o=camPos();
-  const t=now/1000;
-  // raw front-camera frames are not mirrored: moving right moves you left in the image
-  head={x:fx.f(-mx*k+o.x,t),y:fy.f(-my*k+o.y,t),z:fz.f(d,t)};
-  target.set((head.x-tune.xoff)*tune.gain,head.y*tune.gain+tune.yoff,THREE.MathUtils.clamp(head.z,10,120));
-  status(Math.round(head.z)+' cm away');
-  $('readout').textContent=`Eye: ${target.x.toFixed(1)} across · ${target.y.toFixed(1)} up · ${target.z.toFixed(1)} out (cm)`;
+  const r=landmarker.detectForVideo(video,now),p=r.faceLandmarks?.[0];
+  const rest=restingEye();
+  if(!p){if(now-lastSeen>1250){target.lerp(rest,.06);if(anchor)status('Can’t see your face')}return}
+  lastSeen=now;
+  const t=now/1000,raw=camEye(p,video.videoWidth,video.videoHeight);
+  const c=V(fX.f(raw.x,t),fY.f(raw.y,t),fZ.f(raw.z,t));lastCam=c;
+  if(!anchor){
+    calm.push({t,c});calm=calm.filter(s=>t-s.t<=.6);
+    const m=calm.reduce((a,s)=>a.add(s.c),V()).multiplyScalar(1/calm.length);
+    const still=calm.every(s=>s.c.distanceTo(m)<4.5);
+    if(calm.length>=12&&t-calm[0].t>=.4&&still){anchor=m;status('Locked. Move your head to look around')}
+    else{target.copy(rest);return}
+  }
+  const dlt=camToStageDir(c.clone().sub(anchor));
+  let e=V(rest.x+dlt.x*tune.gain,rest.y+dlt.y*tune.gain,rest.z+dlt.z);
+  if(folded)e=clampEye(cushion(e,rest));
+  target.copy(e);
 }
-// with the camera on: keep your eye where the object looked solid, tap Recenter, and the tracking is scaled and shifted to match that spot
 function recenter(){
-  lastInput=performance.now();
-  if(!head){resetEye();if(folded)viewHint();return}
-  const a=anchor||target.clone(),o=camPos();
-  const ratio=THREE.MathUtils.clamp(a.z/head.z,.5,2);
-  tune.dist=THREE.MathUtils.clamp(tune.dist*ratio,.4,2.5);
-  const hx=(head.x-o.x)*ratio+o.x,hy=(head.y-o.y)*ratio+o.y;
-  tune.xoff=hx-a.x/tune.gain;
-  tune.yoff=Math.round((a.y-hy*tune.gain)*2)/2;
-  try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){}
-  fx=new OneEuro();fy=new OneEuro();fz=new OneEuro(.6,.02);syncTune();
-  status('Locked to this spot');
+  if(tracking){anchor=null;calm=[];status('Hold still to lock…');return}
+  view={dx:0,dd:0,fx:0,fy:0};saveView();target.copy(restingEye());hint();
 }
 $('cam').onclick=startCam;$('recenter').onclick=recenter;
 
-// ---------- mode + fold line ----------
+// ---------- drag (no camera): move the resting viewpoint ----------
+let drag=null,lastInput=0;
+canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,y:e.clientY,v:{...view}};canvas.setPointerCapture(e.pointerId);lastInput=performance.now()});
+canvas.addEventListener('pointermove',e=>{
+  if(!drag)return;lastInput=performance.now();
+  const mx=e.clientX-drag.x,my=e.clientY-drag.y;
+  if(folded){view.dx=clamp(drag.v.dx-mx*28/innerWidth,-15,15);view.dd=clamp(drag.v.dd+my*.15,-35,25)}
+  else{view.fx=clamp(drag.v.fx-mx*28/innerWidth,-18,18);view.fy=clamp(drag.v.fy+my*28/innerWidth,-14,14)}
+  if(!tracking){target.copy(restingEye());hint()}
+});
+canvas.addEventListener('pointerup',e=>{
+  if(drag&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<6){view={...drag.v};document.body.classList.toggle('clean')}
+  else if(drag)saveView();
+  drag=null;
+});
+function hint(){
+  if(tracking)return;
+  if(!folded){status('Drag to look around');return}
+  const r=restingEye();
+  status(`Fold ${Math.round(G.hinge)}° · eye ${Math.round(r.y)} cm up, ${Math.round(r.z)} cm out · drag until it stands straight · tap to hide`);
+}
+
+// ---------- mode, fold line, tuning ----------
 function setMode(f){
   folded=f;store.set('mode',f?'folded':'flat');
-  $('mode').textContent=f?'Folded 90°':'Flat';
-  $('crease').style.display=f?'':'none';
-  layout();
-  if(!tracking)f?viewHint():status('Drag to look around');
+  $('mode').textContent=f?'Folded':'Handheld';
+  layout();hint();
 }
 $('mode').onclick=()=>setMode(!folded);
 $('crease').onclick=()=>{$('cal').classList.add('on');$('line').classList.add('on');$('line').style.top=foldPx+'px'};
 $('cal').addEventListener('pointermove',e=>{$('line').style.top=e.clientY+'px'});
-$('cal').addEventListener('pointerup',e=>{
-  foldFrac=e.clientY/innerHeight;store.set('fold',foldFrac);
-  $('cal').classList.remove('on');$('line').classList.remove('on');layout();
-});
+$('cal').addEventListener('pointerup',e=>{foldFrac=e.clientY/innerHeight;store.set('fold',foldFrac);$('cal').classList.remove('on');$('line').classList.remove('on');layout()});
 
-// ---------- tuning ----------
-const keys=['scale','dist','gain','yoff'],fmt={scale:v=>v.toFixed(2)+'×',dist:v=>v.toFixed(2)+'×',gain:v=>v.toFixed(2)+'×',yoff:v=>(v>0?'+':'')+v+' cm'};
-function syncBar(){$('bar').style.width=(5/cmpx())+'px'}
-function syncTune(){syncBar();for(const k of keys){$('t-'+k).value=tune[k];$('v-'+k).textContent=fmt[k](+tune[k])}}
-for(const k of keys)$('t-'+k).addEventListener('input',e=>{tune[k]=+e.target.value;$('v-'+k).textContent=fmt[k](tune[k]);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(err){};if(k==='scale'){layout();syncBar()}});
-$('t-30').onclick=()=>{if(!rawD){status('Start the camera first');return}tune.dist=THREE.MathUtils.clamp(tune.dist*30/rawD,.5,2);fz=new OneEuro(.6,.02);try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){}syncTune();status('Distance set')};
-$('tunebtn').onclick=()=>{$('tune').hidden=!$('tune').hidden};
+const keys=['hinge','gain','pitch','trim','scale'];
+const fmt={hinge:v=>v+'°',gain:v=>v.toFixed(2)+'×',pitch:v=>v.toFixed(1)+'°',trim:v=>(v>0?'+':'')+v.toFixed(1)+' cm',scale:v=>v.toFixed(2)+'×'};
+function syncTune(){
+  for(const k of keys){$('t-'+k).value=tune[k];$('v-'+k).textContent=fmt[k](+tune[k])}
+  if(tune.pitchAuto){$('t-pitch').value=effPitch();$('v-pitch').textContent='auto '+effPitch().toFixed(0)+'°'}
+  if(tune.hingeAuto&&sensorHinge!=null){$('t-hinge').value=Math.round(sensorHinge);$('v-hinge').textContent=Math.round(sensorHinge)+'° auto'}
+  $('bar').style.width=(5/cmpx())+'px';
+  $('t-auto').textContent=tune.hingeAuto?'Fold from sensor: on':'Fold from sensor: off';
+  $('t-flip').textContent=tune.flip?'Left/right: flipped':'Flip left/right';
+}
+for(const k of keys)$('t-'+k).addEventListener('input',e=>{
+  tune[k]=+e.target.value;if(k==='hinge')tune.hingeAuto=false;if(k==='pitch')tune.pitchAuto=false;
+  saveTune();syncTune();if(k==='scale')layout();else{updateGeom();if(!tracking)target.copy(restingEye())}
+});
+$('t-auto').onclick=()=>{tune.hingeAuto=!tune.hingeAuto;if(tune.hingeAuto)enableSensor();saveTune();syncTune()};
+$('t-flip').onclick=()=>{tune.flip=!tune.flip;saveTune();syncTune();if(tracking){anchor=null;calm=[]}};
+$('tunebtn').onclick=()=>{$('tune').hidden=!$('tune').hidden;if(tune.hingeAuto)enableSensor()};
 $('t-done').onclick=()=>{$('tune').hidden=true};
-$('t-reset').onclick=()=>{tune={...TUNE0};view={x:0,el:30,r:40};saveView();try{localStorage.setItem('tune',JSON.stringify(tune))}catch(e){};syncTune();layout()};
-syncTune();
+$('t-reset').onclick=()=>{tune={...TUNE0};view={dx:0,dd:0,fx:0,fy:0};saveTune();saveView();syncTune();layout()};
 
 // ---------- loop ----------
 const reduce=matchMedia('(prefers-reduced-motion:reduce)').matches;
-function frame(t){
-  track();
-  if(!tracking&&!drag&&!reduce&&!folded&&t-lastInput>3000){
-    const k=Math.min(1,(t-lastInput-3000)/2000),base=folded?18:(Ht-Hb)/2;
-    target.set(Math.sin(t/2000)*12*k,base+Math.sin(t/2900)*5*k,folded?Hb+24:(coarse?32:60));
-  }
-  if(tracking)eye.copy(target);else eye.lerp(target,.12);
-  const spin=holder.getObjectByName('spin');if(spin&&!reduce)spin.rotation.y=t/4000;
+let last=performance.now(),uiTick=0;
+function frame(now){
+  const dt=(now-last)/1000;last=now;
+  updateGeom();
+  track(now);
+  if(!tracking&&!folded&&!drag&&!reduce&&now-lastInput>3000){
+    const k=Math.min(1,(now-lastInput-3000)/2000);target.copy(restingEye()).add(V(Math.sin(now/2000)*12*k,Math.sin(now/2900)*5*k,0));
+  }else if(!tracking&&folded&&!drag)target.copy(restingEye());
+  eye.copy(spring.step(target,dt));
+  if(folded&&eye.dot(G.nrm)<1)eye.addScaledVector(G.nrm,1-eye.dot(G.nrm));
+  const spin=holder.getObjectByName('spin');if(spin&&!reduce)spin.rotation.y=now/4000;
   draw();
+  if(++uiTick%15===0){
+    $('readout').textContent=`Eye ${eye.x.toFixed(1)}, ${eye.y.toFixed(1)} up, ${eye.z.toFixed(1)} out (cm) · fold ${Math.round(G.hinge)}° ${tune.hingeAuto&&sensorHinge!=null?'(sensor)':'(manual)'} · fold line: ${foldSrc}`;
+    if(!tracking&&folded&&!drag&&tune.hingeAuto&&sensorHinge!=null)hint();
+    if(!$('tune').hidden&&(tune.pitchAuto||tune.hingeAuto))syncTune();
+  }
   requestAnimationFrame(frame);
 }
 addEventListener('resize',layout);
-setMode(folded);show('task');
-if(folded)viewHint();else status('Tap Start camera, or drag');
+syncTune();setMode(folded);show('task');
+target.copy(restingEye());spring.reset(target);eye.copy(target);
 requestAnimationFrame(frame);
 }
 </script>
